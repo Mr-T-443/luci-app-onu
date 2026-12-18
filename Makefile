@@ -1,5 +1,5 @@
 CC ?= gcc
-CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections
+CFLAGS ?= -std=c11 -O2 -ftree-vectorize -Wall -Wextra -Werror -ffunction-sections -fdata-sections
 LDFLAGS ?= -Wl,--gc-sections
 SRCS := src/main.c src/ring.c src/proto.c src/ipc.c
 

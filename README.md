@@ -16,6 +16,17 @@ Native OpenWrt 25.12 LuCI application and zero-broker C11 UDP+JSONL telemetry, c
   - **Status → SFP ONU → Configuration**: Native CBI form for ONU IP, ports, optional shared token, RAM ring size, offline timeout, time push interval, and `fw4` rule toggle.
   - **Status → Overview** (`25_onu.js`): Compact live summary card.
 
+## Performance (`onud` on ARM64 Cortex-A53)
+
+Measured over `50,000` real-schema `775 B` telemetry UDP frames + `5,000` state JSON snapshots (3 interleaved runs + `perf stat` hardware PMUs):
+
+| Build | Median Latency | User Instructions | Branches | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline (`-O2`, `snprintf`/`strstr`) | `6,180 ns/pkt` | `522,209,419` | `67,633,283` | `1.00×` |
+| Optimized (`-O2`, zero-`snprintf` + zero-copy ring) | `4,720 ns/pkt` | `409,286,578` | `49,315,220` | `1.31×` |
+| Optimized + `-flto=auto -ftree-vectorize` (NEON) | **`2,380 ns/pkt`** | **`148,106,156`** | **`9,866,829`** | **`2.60×`** |
+| Optimized + PGO + LTO | `2,360 ns/pkt` | `150,882,976` | `7,441,049` | `2.62×` |
+
 ## Build & Test
 
 ```sh
