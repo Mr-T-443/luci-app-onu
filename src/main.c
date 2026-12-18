@@ -1,0 +1,275 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#define _GNU_SOURCE
+#include "onud.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_stop;
+
+static void on_sig(int sig)
+{
+	(void)sig;
+	g_stop = 1;
+}
+
+static void cfg_defaults(struct onud_cfg *c)
+{
+	memset(c, 0, sizeof(*c));
+	snprintf(c->listen_addr, sizeof(c->listen_addr), "0.0.0.0");
+	c->listen_port = 4177U;
+	snprintf(c->onu_ip, sizeof(c->onu_ip), "192.168.0.1");
+	c->onu_port = 4178U;
+	snprintf(c->state_dir, sizeof(c->state_dir), "/var/run/onu");
+	c->history_cap = ONUD_DEF_HISTORY;
+	c->offline_ms = 10000U;
+	c->time_push_s = 3600U;
+	c->strict_ip = true;
+}
+
+static void load_token_file(struct onud_cfg *c, const char *path)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return;
+	n = read(fd, c->token, sizeof(c->token) - 1);
+	close(fd);
+	if (n <= 0) {
+		c->token[0] = '\0';
+		return;
+	}
+	while (n > 0 && (c->token[n - 1] == '\n' || c->token[n - 1] == '\r' || c->token[n - 1] == ' '))
+		n--;
+	c->token[n] = '\0';
+}
+
+static void apply_opt_net(struct onud_cfg *c, int opt, const char *arg)
+{
+	if (opt == 'l')
+		snprintf(c->listen_addr, sizeof(c->listen_addr), "%s", arg);
+	else if (opt == 'p')
+		c->listen_port = (uint16_t)strtoul(arg, NULL, 10);
+	else if (opt == 'o')
+		snprintf(c->onu_ip, sizeof(c->onu_ip), "%s", arg);
+	else if (opt == 'P')
+		c->onu_port = (uint16_t)strtoul(arg, NULL, 10);
+	else if (opt == 'a')
+		c->strict_ip = false;
+}
+
+static void apply_opt(struct onud_cfg *c, int opt, const char *arg)
+{
+	if (opt == 't')
+		snprintf(c->token, sizeof(c->token), "%s", arg);
+	else if (opt == 'T')
+		load_token_file(c, arg);
+	else if (opt == 'H')
+		c->history_cap = (uint32_t)strtoul(arg, NULL, 10);
+	else if (opt == 's')
+		snprintf(c->state_dir, sizeof(c->state_dir), "%s", arg);
+	else if (opt == 'O')
+		c->offline_ms = (uint32_t)strtoul(arg, NULL, 10) * 1000U;
+	else if (opt == 'S')
+		c->time_push_s = (uint32_t)strtoul(arg, NULL, 10);
+	else
+		apply_opt_net(c, opt, arg);
+}
+
+static bool init_udp_socket(struct onud_state *s)
+{
+	struct sockaddr_in sa;
+	struct in_addr onu_in;
+	int one = 1, rcvbuf = 131072, fl;
+
+	if (inet_pton(AF_INET, s->cfg.onu_ip, &onu_in) != 1)
+		return false;
+	s->onu_ip_be = onu_in.s_addr;
+	s->udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s->udp_fd < 0)
+		return false;
+	fl = fcntl(s->udp_fd, F_GETFL, 0);
+	if (fl >= 0)
+		(void)fcntl(s->udp_fd, F_SETFL, fl | O_NONBLOCK);
+	(void)fcntl(s->udp_fd, F_SETFD, FD_CLOEXEC);
+	(void)setsockopt(s->udp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	(void)setsockopt(s->udp_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(s->cfg.listen_port);
+	if (inet_pton(AF_INET, s->cfg.listen_addr, &sa.sin_addr) != 1)
+		sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	if (bind(s->udp_fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		close(s->udp_fd);
+		s->udp_fd = -1;
+		return false;
+	}
+	return true;
+}
+
+static void drain_udp(struct onud_state *s, uint64_t now_ms)
+{
+	char buf[ONUD_MAX_PKT];
+	struct sockaddr_in src;
+	socklen_t slen;
+	ssize_t n;
+
+	for (;;) {
+		slen = sizeof(src);
+		n = recvfrom(s->udp_fd, buf, sizeof(buf) - 1, 0,
+			     (struct sockaddr *)&src, &slen);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (n == 0)
+			continue;
+		proto_handle_udp(s, buf, (size_t)n, &src, now_ms, onud_wall_ms());
+	}
+}
+
+static int next_timeout_ms(const struct onud_state *s, uint64_t now_ms)
+{
+	uint64_t best = 5000ULL;
+	int i;
+
+	for (i = 0; i < ONUD_MAX_CLIENTS; i++) {
+		if (s->clients[i].fd >= 0 && s->clients[i].deadline_ms > now_ms) {
+			uint64_t d = s->clients[i].deadline_ms - now_ms;
+			if (d < best)
+				best = d;
+		} else if (s->clients[i].fd >= 0) {
+			return 10;
+		}
+	}
+	if (s->st.last_rx_mono_ms > 0) {
+		uint64_t off_at = s->st.last_rx_mono_ms + s->cfg.offline_ms + 50ULL;
+		if (off_at > now_ms && off_at - now_ms < best)
+			best = off_at - now_ms;
+	}
+	return (int)best;
+}
+
+static int build_pollfds(const struct onud_state *s, struct pollfd *pfds, int *cidx)
+{
+	int nfds = 0, i;
+
+	pfds[nfds].fd = s->udp_fd;
+	pfds[nfds].events = POLLIN;
+	cidx[nfds++] = -1;
+	pfds[nfds].fd = s->unix_fd;
+	pfds[nfds].events = POLLIN;
+	cidx[nfds++] = -2;
+	for (i = 0; i < ONUD_MAX_CLIENTS; i++) {
+		if (s->clients[i].fd >= 0 && !s->clients[i].waiting_ack) {
+			pfds[nfds].fd = s->clients[i].fd;
+			pfds[nfds].events = POLLIN;
+			cidx[nfds++] = i;
+		}
+	}
+	return nfds;
+}
+
+static bool is_online_at(const struct onud_state *s, uint64_t ts_ms)
+{
+	if (s->st.last_rx_mono_ms == 0 || ts_ms < s->st.last_rx_mono_ms)
+		return false;
+	return (ts_ms - s->st.last_rx_mono_ms) <= s->cfg.offline_ms;
+}
+
+static void maintenance_tick(struct onud_state *s, uint64_t now_ms)
+{
+	bool was_online = is_online_at(s, s->last_state_write_ms);
+	bool is_online = is_online_at(s, now_ms);
+
+	ipc_expire_clients(s, now_ms);
+	if (s->cfg.time_push_s > 0 && is_online &&
+	    now_ms >= s->st.last_push_mono_ms + (uint64_t)s->cfg.time_push_s * 1000ULL)
+		proto_send_time_set(s, now_ms);
+	if (s->state_dirty || (was_online && !is_online))
+		(void)ipc_write_state_file(s, now_ms);
+}
+
+static void run_loop(struct onud_state *s)
+{
+	struct pollfd pfds[2 + ONUD_MAX_CLIENTS];
+	int cidx[2 + ONUD_MAX_CLIENTS];
+
+	while (!g_stop) {
+		uint64_t now_ms = onud_mono_ms();
+		int nfds = build_pollfds(s, pfds, cidx);
+		int rc = poll(pfds, (nfds_t)nfds, next_timeout_ms(s, now_ms));
+
+		now_ms = onud_mono_ms();
+		if (rc > 0) {
+			int i;
+
+			for (i = 0; i < nfds; i++) {
+				if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0)
+					continue;
+				if (cidx[i] == -1)
+					drain_udp(s, now_ms);
+				else if (cidx[i] == -2)
+					ipc_accept_client(s, now_ms);
+				else
+					ipc_handle_client(s, cidx[i], now_ms);
+			}
+		}
+		maintenance_tick(s, now_ms);
+	}
+}
+
+int main(int argc, char **argv)
+{
+	static struct onud_state st;
+	const char *client_sock = NULL;
+	int opt;
+
+	cfg_defaults(&st.cfg);
+	st.udp_fd = -1;
+	st.unix_fd = -1;
+	while ((opt = getopt(argc, argv, "l:p:o:P:t:T:H:s:O:S:aC:")) != -1) {
+		if (opt == 'C')
+			client_sock = optarg;
+		else
+			apply_opt(&st.cfg, opt, optarg);
+	}
+	if (client_sock)
+		return ipc_client_run(client_sock, optind < argc ? argv[optind] : "status");
+
+	snprintf(st.cfg.sock_path, sizeof(st.cfg.sock_path), "%s/onud.sock", st.cfg.state_dir);
+	snprintf(st.cfg.state_path, sizeof(st.cfg.state_path), "%s/state.json", st.cfg.state_dir);
+	snprintf(st.cfg.state_tmp, sizeof(st.cfg.state_tmp), "%s/.state.tmp", st.cfg.state_dir);
+
+	if (!ring_init(&st, st.cfg.history_cap) || !init_udp_socket(&st) || !ipc_init(&st)) {
+		ipc_close(&st);
+		if (st.udp_fd >= 0)
+			close(st.udp_fd);
+		ring_free(&st);
+		return 1;
+	}
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGINT, on_sig);
+	signal(SIGTERM, on_sig);
+	st.st.start_mono_ms = onud_mono_ms();
+	st.st.last_push_mono_ms = st.st.start_mono_ms;
+	(void)ipc_write_state_file(&st, st.st.start_mono_ms);
+
+	run_loop(&st);
+
+	ipc_close(&st);
+	close(st.udp_fd);
+	ring_free(&st);
+	return 0;
+}

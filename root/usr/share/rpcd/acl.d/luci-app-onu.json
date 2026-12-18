@@ -1,0 +1,17 @@
+{
+	"luci-app-onu": {
+		"description": "Grant access to SFP ONU telemetry dashboard, remote commands, and UCI configuration",
+		"read": {
+			"ubus": {
+				"luci.onu": [ "status", "history", "export_jsonl" ]
+			},
+			"uci": [ "onu" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.onu": [ "command", "sync_time" ]
+			},
+			"uci": [ "onu" ]
+		}
+	}
+}

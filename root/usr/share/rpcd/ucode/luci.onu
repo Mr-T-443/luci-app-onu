@@ -1,0 +1,141 @@
+'use strict';
+
+import { readfile, popen } from 'fs';
+
+const STATE_PATH = '/var/run/onu/state.json';
+const SOCK_PATH  = '/var/run/onu/onud.sock';
+const ONUD_BIN   = '/usr/sbin/onud';
+
+const ALLOWED_CMDS = {
+	ping: true,
+	status: true,
+	meta: true,
+	pause: true,
+	resume: true,
+	set_interval: true,
+	sync_time: true,
+	set_time: true,
+	oamd_restart: true,
+	oamd_trace: true,
+	slot_refresh: true,
+	commit_slot: true,
+	diag_logs: true,
+	reboot: true
+};
+
+function run_ctl(req) {
+	const safe = replace(req, /'/g, '');
+	const p = popen(`${ONUD_BIN} -C ${SOCK_PATH} '${safe}' 2>/dev/null`, 'r');
+	if (!p)
+		return null;
+	const out = p.read('all');
+	p.close();
+	return out;
+}
+
+function parse_json_safe(raw) {
+	if (!raw || length(raw) == 0)
+		return null;
+	try {
+		return json(raw);
+	} catch (e) {
+		return null;
+	}
+}
+
+function read_status() {
+	const data = parse_json_safe(readfile(STATE_PATH));
+	if (data)
+		return data;
+	return {
+		online: false,
+		age_ms: 0,
+		daemon: null,
+		meta: null,
+		telem: null,
+		acks: []
+	};
+}
+
+function clamp_limit(val, def_val) {
+	let n = int(val ?? def_val);
+	if (n < 1)
+		n = def_val;
+	if (n > 1800)
+		n = 1800;
+	return n;
+}
+
+function build_cmd_payload(args) {
+	const cmd = args?.cmd ?? '';
+	if (!ALLOWED_CMDS[cmd])
+		return null;
+	const body = { cmd };
+	if (args.ms != null)
+		body.ms = int(args.ms);
+	if (args.slot != null)
+		body.slot = int(args.slot);
+	if (args.epoch != null)
+		body.epoch = int(args.epoch);
+	if (args.stratum != null)
+		body.stratum = int(args.stratum);
+	if (args.enable != null)
+		body.enable = !!args.enable;
+	if (args.confirm != null)
+		body.confirm = !!args.confirm;
+	return body;
+}
+
+const methods = {
+	status: {
+		call: function() {
+			return read_status();
+		}
+	},
+
+	history: {
+		args: { limit: 300 },
+		call: function(request) {
+			const lim = clamp_limit(request.args?.limit, 300);
+			const parsed = parse_json_safe(run_ctl(`history ${lim}`));
+			return parsed ?? { samples: [] };
+		}
+	},
+
+	export_jsonl: {
+		args: { limit: 600 },
+		call: function(request) {
+			const lim = clamp_limit(request.args?.limit, 600);
+			const raw = run_ctl(`export ${lim}`);
+			return { jsonl: raw ?? '' };
+		}
+	},
+
+	command: {
+		args: {
+			cmd: 'ping',
+			ms: 0,
+			slot: 0,
+			epoch: 0,
+			stratum: 0,
+			enable: false,
+			confirm: false
+		},
+		call: function(request) {
+			const payload = build_cmd_payload(request.args);
+			if (!payload)
+				return { ok: false, error: 'unsupported command' };
+			const raw = run_ctl(`cmd ${sprintf('%J', payload)}`);
+			return parse_json_safe(raw) ?? { ok: false, error: 'onud unavailable' };
+		}
+	},
+
+	sync_time: {
+		call: function() {
+			const raw = run_ctl('sync_time');
+			return parse_json_safe(raw) ?? { ok: false, error: 'onud unavailable' };
+		}
+	}
+};
+
+return { 'luci.onu': methods };

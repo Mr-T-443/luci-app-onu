@@ -1,0 +1,23 @@
+# luci-app-onu
+
+Native OpenWrt 25.12 LuCI application and zero-broker C11 UDP+JSONL telemetry, clock-sync, and remote-management daemon (`onud`) for RTL9602C SFP ONU sticks running [`rtl9602c-openwrt`](https://github.com/Mr-T-443/rtl9602c-openwrt) (`PROFILE=headless-epon`).
+
+## Architecture
+
+- **`onud` (`/usr/sbin/onud`, single-binary C11 daemon):**
+  - Binds UDP (default `0.0.0.0:4177`), validates ONU source IPv4 (default `192.168.0.1`) and optional shared command token.
+  - Responds immediately to `{"t":"time_req"}` with 4-timestamp RTT-compensated `{"t":"time_rsp"}` (Stratum 3 when router `adjtimex()` is synchronized, Stratum 6 otherwise) and pushes `{"t":"time_set"}` automatically on ONU reboot detection and every `time_push_s` (default `3600` s).
+  - Keeps telemetry history strictly in an in-RAM ring buffer (`history_size`, default `300` samples = 10 min @ 2 s) and atomic `/var/run/onu/state.json` on `tmpfs` — **zero NVMe/flash wear**.
+  - Serves `status`, `history`, `export`, `sync_time`, and allowlisted remote commands (`ping`, `status`, `meta`, `pause`, `resume`, `set_interval`, `sync_time`, `set_time`, `oamd_restart`, `oamd_trace`, `slot_refresh`, `commit_slot`, `diag_logs`, `reboot`) over `/var/run/onu/onud.sock` with live ACK correlation.
+- **Native OpenWrt 25.12 LuCI (`ucode` + `rpcd` + JS):**
+  - UCI `/etc/config/onu` + `procd` `/etc/init.d/onud` with automatic `fw4` UDP firewall rule management (`Allow-SFP-ONU-UDP`).
+  - `rpcd` `ucode` object `luci.onu` (`/usr/share/rpcd/ucode/luci.onu`) + ACL (`/usr/share/rpcd/acl.d/luci-app-onu.json`).
+  - **Status → SFP ONU → Dashboard**: Live KPI cards with inline SVG sparklines, SFF-8472 optics & DDM alarm limits, EPON/MPCP/OAM/FEC, Host SerDes & UNI/PON switch MIBs, NIC/`br0`, watchdog/respawn, clock sync, remote commands + confirmation modals, ACK console, and JSONL export.
+  - **Status → SFP ONU → Configuration**: Native CBI form for ONU IP, ports, optional shared token, RAM ring size, offline timeout, time push interval, and `fw4` rule toggle.
+  - **Status → Overview** (`25_onu.js`): Compact live summary card.
+
+## Build & Test
+
+```sh
+make audit   # ASan/UBSan + release builds, end-to-end UDP/IPC tests, JS view tests, cppcheck, lizard -C 10, actionlint
+```

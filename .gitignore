@@ -1,0 +1,10 @@
+onud
+onud-san
+*.o
+*.gcda
+*.gcno
+perf-results/
+sdk/
+sdk.tar.zst
+artifact/
+__pycache__/

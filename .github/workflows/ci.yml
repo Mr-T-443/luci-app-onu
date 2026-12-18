@@ -1,0 +1,62 @@
+name: CI and OpenWrt 25.12.6 APK Build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install audit tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc cppcheck python3-pip
+          pip3 install --break-system-packages lizard
+      - name: Run unit tests, sanitizers, JS view checks, cppcheck and lizard
+        run: make audit
+
+  openwrt-apk:
+    needs: test-and-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch pinned OpenWrt 25.12.6 mediatek/filogic SDK
+        run: |
+          sdk=openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          curl -fLsS --retry 3 "https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/$sdk" -o sdk.tar.zst
+          echo '1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e  sdk.tar.zst' | sha256sum -c -
+          mkdir sdk
+          tar --zstd -xf sdk.tar.zst -C sdk --strip-components=1
+          mkdir -p sdk/package/luci-app-onu
+          cp -R openwrt/Makefile src root htdocs sdk/package/luci-app-onu/
+          mv sdk/package/luci-app-onu/Makefile sdk/package/luci-app-onu/Makefile.raw
+          sed 's|$(CURDIR)/../|$(CURDIR)/|g' sdk/package/luci-app-onu/Makefile.raw > sdk/package/luci-app-onu/Makefile
+          rm sdk/package/luci-app-onu/Makefile.raw
+      - name: Compile onud (aarch64_cortex-a53) and luci-app-onu APK packages
+        working-directory: sdk
+        run: |
+          make defconfig
+          make -j4 package/luci-app-onu/compile V=s
+          mkdir -p ../artifact
+          find bin -type f \( -name 'onud-*.apk' -o -name 'luci-app-onu-*.apk' \) -exec cp {} ../artifact/ \;
+          cd ../artifact
+          ls -la
+          sha256sum *.apk > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: luci-app-onu-openwrt-25.12.6-filogic
+          path: artifact/
+          retention-days: 14
