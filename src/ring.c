@@ -2,10 +2,17 @@
 #define _GNU_SOURCE
 #include "onud.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+struct jbuf {
+	char *buf;
+	size_t cap;
+	size_t len;
+};
+
+#define JB_LIT(b, s) jb_raw((b), (s), sizeof(s) - 1)
 
 uint64_t onud_mono_ms(void)
 {
@@ -37,6 +44,8 @@ bool ring_init(struct onud_state *s, uint32_t cap)
 	s->hist_cap = cap;
 	s->hist_head = 0;
 	s->hist_count = 0;
+	s->latest_telem_idx = 0;
+	s->has_telem = false;
 	return true;
 }
 
@@ -47,6 +56,7 @@ void ring_free(struct onud_state *s)
 	s->hist_cap = 0;
 	s->hist_head = 0;
 	s->hist_count = 0;
+	s->has_telem = false;
 }
 
 static void store_slot(struct pkt_slot *slot, const char *json, size_t len, uint64_t wall_ms)
@@ -61,11 +71,15 @@ static void store_slot(struct pkt_slot *slot, const char *json, size_t len, uint
 
 void ring_push_telem(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms)
 {
-	store_slot(&s->latest_telem, json, len, wall_ms);
+	uint32_t idx;
+
 	if (!s->hist || s->hist_cap == 0)
 		return;
-	store_slot(&s->hist[s->hist_head], json, len, wall_ms);
-	s->hist_head = (s->hist_head + 1U) % s->hist_cap;
+	idx = s->hist_head;
+	store_slot(&s->hist[idx], json, len, wall_ms);
+	s->latest_telem_idx = idx;
+	s->has_telem = true;
+	s->hist_head = (idx + 1U) % s->hist_cap;
 	if (s->hist_count < s->hist_cap)
 		s->hist_count++;
 }
@@ -83,44 +97,102 @@ void ring_push_ack(struct onud_state *s, const char *json, size_t len, uint64_t 
 		s->ack_count++;
 }
 
-static size_t append_raw(char *dst, size_t cap, size_t pos, const char *src, size_t len)
+static void jb_ch(struct jbuf *b, char c)
 {
-	if (pos + len >= cap)
-		return pos;
-	memcpy(dst + pos, src, len);
-	pos += len;
-	dst[pos] = '\0';
-	return pos;
+	if (b->len + 1 < b->cap) {
+		b->buf[b->len++] = c;
+		b->buf[b->len] = '\0';
+	}
 }
 
-static size_t append_lit(char *dst, size_t cap, size_t pos, const char *lit)
+static void jb_raw(struct jbuf *b, const char *s, size_t n)
 {
-	return append_raw(dst, cap, pos, lit, strlen(lit));
+	if (b->len + n >= b->cap)
+		return;
+	memcpy(b->buf + b->len, s, n);
+	b->len += n;
+	b->buf[b->len] = '\0';
 }
 
-static size_t append_acks_json(const struct onud_state *s, char *buf, size_t cap, size_t pos)
+static void jb_u64(struct jbuf *b, uint64_t v)
+{
+	char tmp[24];
+	size_t n = 0;
+
+	do {
+		tmp[n++] = (char)('0' + (v % 10ULL));
+		v /= 10ULL;
+	} while (v > 0);
+	if (b->len + n >= b->cap)
+		return;
+	while (n > 0)
+		b->buf[b->len++] = tmp[--n];
+	b->buf[b->len] = '\0';
+}
+
+static void jb_i64(struct jbuf *b, int64_t v)
+{
+	uint64_t u;
+
+	if (v < 0) {
+		jb_ch(b, '-');
+		u = (uint64_t)(-(v + 1)) + 1ULL;
+	} else {
+		u = (uint64_t)v;
+	}
+	jb_u64(b, u);
+}
+
+static void fmt_daemon_stats(struct jbuf *b, const struct onud_stats *st, uint64_t up_s)
+{
+	JB_LIT(b, "\"daemon\":{\"up_s\":"); jb_u64(b, up_s);
+	JB_LIT(b, ",\"rx_telem\":"); jb_u64(b, st->rx_telem);
+	JB_LIT(b, ",\"rx_meta\":"); jb_u64(b, st->rx_meta);
+	JB_LIT(b, ",\"rx_ack\":"); jb_u64(b, st->rx_ack);
+	JB_LIT(b, ",\"rx_time_req\":"); jb_u64(b, st->rx_time_req);
+	JB_LIT(b, ",\"rx_bad_src\":"); jb_u64(b, st->rx_bad_src);
+	JB_LIT(b, ",\"rx_bad_pkt\":"); jb_u64(b, st->rx_bad_pkt);
+	JB_LIT(b, ",\"tx_time_rsp\":"); jb_u64(b, st->tx_time_rsp);
+	JB_LIT(b, ",\"tx_time_set\":"); jb_u64(b, st->tx_time_set);
+	JB_LIT(b, ",\"tx_cmd\":"); jb_u64(b, st->tx_cmd);
+	JB_LIT(b, ",\"tx_err\":"); jb_u64(b, st->tx_err);
+	JB_LIT(b, ",\"reboots\":"); jb_u64(b, st->reboots_seen);
+	jb_ch(b, '}');
+}
+
+static void fmt_acks_json(struct jbuf *b, const struct onud_state *s)
 {
 	uint32_t i, start;
 
-	pos = append_lit(buf, cap, pos, "[");
+	jb_ch(b, '[');
 	start = (s->ack_head + ONUD_ACK_RING - s->ack_count) % ONUD_ACK_RING;
 	for (i = 0; i < s->ack_count; i++) {
 		const struct pkt_slot *a = &s->acks[(start + i) % ONUD_ACK_RING];
 
 		if (i > 0)
-			pos = append_lit(buf, cap, pos, ",");
-		pos = append_raw(buf, cap, pos, a->json, a->len);
+			jb_ch(b, ',');
+		jb_raw(b, a->json, a->len);
 	}
-	return append_lit(buf, cap, pos, "]");
+	jb_ch(b, ']');
+}
+
+static void fmt_opt_slot(struct jbuf *b, const struct pkt_slot *slot, bool valid)
+{
+	if (valid && slot && slot->len > 0)
+		jb_raw(b, slot->json, slot->len);
+	else
+		JB_LIT(b, "null");
 }
 
 size_t ring_format_state_json(const struct onud_state *s, uint64_t now_ms, char *buf, size_t cap)
 {
+	struct jbuf b = { buf, cap, 0 };
 	uint64_t age_ms = 0, up_s = 0;
 	bool online = false;
-	int n;
-	size_t pos;
 
+	if (!buf || cap < 64)
+		return 0;
+	buf[0] = '\0';
 	if (s->st.last_rx_mono_ms > 0 && now_ms >= s->st.last_rx_mono_ms) {
 		age_ms = now_ms - s->st.last_rx_mono_ms;
 		online = age_ms <= s->cfg.offline_ms;
@@ -128,53 +200,30 @@ size_t ring_format_state_json(const struct onud_state *s, uint64_t now_ms, char 
 	if (now_ms >= s->st.start_mono_ms)
 		up_s = (now_ms - s->st.start_mono_ms) / 1000ULL;
 
-	n = snprintf(buf, cap,
-		     "{\"online\":%s,\"age_ms\":%llu,\"now_ms\":%lld,\"last_rx_ms\":%llu,"
-		     "\"onu_ip\":\"%s\",\"onu_port\":%u,\"listen_port\":%u,"
-		     "\"history_count\":%u,\"history_cap\":%u,"
-		     "\"daemon\":{\"up_s\":%llu,\"rx_telem\":%llu,\"rx_meta\":%llu,"
-		     "\"rx_ack\":%llu,\"rx_time_req\":%llu,\"rx_bad_src\":%llu,"
-		     "\"rx_bad_pkt\":%llu,\"tx_time_rsp\":%llu,\"tx_time_set\":%llu,"
-		     "\"tx_cmd\":%llu,\"tx_err\":%llu,\"reboots\":%u},\"meta\":",
-		     online ? "true" : "false",
-		     (unsigned long long)age_ms,
-		     (long long)onud_wall_ms(),
-		     (unsigned long long)s->st.last_rx_wall_ms,
-		     s->cfg.onu_ip,
-		     (unsigned)(s->peer_seen ? s->peer_port : s->cfg.onu_port),
-		     (unsigned)s->cfg.listen_port,
-		     s->hist_count, s->hist_cap,
-		     (unsigned long long)up_s,
-		     (unsigned long long)s->st.rx_telem,
-		     (unsigned long long)s->st.rx_meta,
-		     (unsigned long long)s->st.rx_ack,
-		     (unsigned long long)s->st.rx_time_req,
-		     (unsigned long long)s->st.rx_bad_src,
-		     (unsigned long long)s->st.rx_bad_pkt,
-		     (unsigned long long)s->st.tx_time_rsp,
-		     (unsigned long long)s->st.tx_time_set,
-		     (unsigned long long)s->st.tx_cmd,
-		     (unsigned long long)s->st.tx_err,
-		     s->st.reboots_seen);
-	if (n < 0 || (size_t)n >= cap)
-		return 0;
-	pos = (size_t)n;
-	if (s->latest_meta.len > 0)
-		pos = append_raw(buf, cap, pos, s->latest_meta.json, s->latest_meta.len);
-	else
-		pos = append_lit(buf, cap, pos, "null");
-	pos = append_lit(buf, cap, pos, ",\"telem\":");
-	if (s->latest_telem.len > 0)
-		pos = append_raw(buf, cap, pos, s->latest_telem.json, s->latest_telem.len);
-	else
-		pos = append_lit(buf, cap, pos, "null");
-	pos = append_lit(buf, cap, pos, ",\"acks\":");
-	pos = append_acks_json(s, buf, cap, pos);
-	return append_lit(buf, cap, pos, "}\n");
+	JB_LIT(&b, "{\"online\":");
+	jb_raw(&b, online ? "true" : "false", online ? 4 : 5);
+	JB_LIT(&b, ",\"age_ms\":"); jb_u64(&b, age_ms);
+	JB_LIT(&b, ",\"now_ms\":"); jb_i64(&b, onud_wall_ms());
+	JB_LIT(&b, ",\"last_rx_ms\":"); jb_u64(&b, s->st.last_rx_wall_ms);
+	JB_LIT(&b, ",\"onu_ip\":\""); jb_raw(&b, s->cfg.onu_ip, strlen(s->cfg.onu_ip));
+	JB_LIT(&b, "\",\"onu_port\":"); jb_u64(&b, s->peer_seen ? s->peer_port : s->cfg.onu_port);
+	JB_LIT(&b, ",\"listen_port\":"); jb_u64(&b, s->cfg.listen_port);
+	JB_LIT(&b, ",\"history_count\":"); jb_u64(&b, s->hist_count);
+	JB_LIT(&b, ",\"history_cap\":"); jb_u64(&b, s->hist_cap);
+	jb_ch(&b, ',');
+	fmt_daemon_stats(&b, &s->st, up_s);
+	JB_LIT(&b, ",\"meta\":");
+	fmt_opt_slot(&b, &s->latest_meta, true);
+	JB_LIT(&b, ",\"telem\":");
+	fmt_opt_slot(&b, s->hist ? &s->hist[s->latest_telem_idx] : NULL, s->has_telem);
+	JB_LIT(&b, ",\"acks\":");
+	fmt_acks_json(&b, s);
+	JB_LIT(&b, "}\n");
+	return b.len;
 }
 
-static size_t append_history_entries(const struct onud_state *s, uint32_t cnt,
-				     bool json_wrap, char *buf, size_t cap, size_t pos)
+static void append_history_entries(struct jbuf *b, const struct onud_state *s,
+				   uint32_t cnt, bool json_wrap)
 {
 	uint32_t start = (s->hist_head + s->hist_cap - cnt) % s->hist_cap;
 	uint32_t i;
@@ -182,22 +231,21 @@ static size_t append_history_entries(const struct onud_state *s, uint32_t cnt,
 	for (i = 0; i < cnt; i++) {
 		const struct pkt_slot *p = &s->hist[(start + i) % s->hist_cap];
 
-		if (pos + p->len + 16 >= cap)
+		if (b->len + p->len + 16 >= b->cap)
 			break;
 		if (json_wrap && i > 0)
-			pos = append_lit(buf, cap, pos, ",");
-		pos = append_raw(buf, cap, pos, p->json, p->len);
+			jb_ch(b, ',');
+		jb_raw(b, p->json, p->len);
 		if (!json_wrap)
-			pos = append_lit(buf, cap, pos, "\n");
+			jb_ch(b, '\n');
 	}
-	return pos;
 }
 
 size_t ring_format_history(const struct onud_state *s, uint32_t limit, bool json_wrap,
 			   char *buf, size_t cap)
 {
+	struct jbuf b = { buf, cap, 0 };
 	uint32_t cnt = s->hist_count;
-	size_t pos = 0;
 
 	if (!buf || cap < 32)
 		return 0;
@@ -205,10 +253,10 @@ size_t ring_format_history(const struct onud_state *s, uint32_t limit, bool json
 	if (limit > 0 && limit < cnt)
 		cnt = limit;
 	if (json_wrap)
-		pos = append_lit(buf, cap, pos, "{\"samples\":[");
+		JB_LIT(&b, "{\"samples\":[");
 	if (s->hist && s->hist_cap > 0 && cnt > 0)
-		pos = append_history_entries(s, cnt, json_wrap, buf, cap, pos);
+		append_history_entries(&b, s, cnt, json_wrap);
 	if (json_wrap)
-		pos = append_lit(buf, cap, pos, "]}\n");
-	return pos;
+		JB_LIT(&b, "]}\n");
+	return b.len;
 }

@@ -87,12 +87,13 @@ struct onud_state {
 	uint32_t hist_cap;
 	uint32_t hist_head;
 	uint32_t hist_count;
+	uint32_t latest_telem_idx;
+	bool has_telem;
 
 	struct pkt_slot acks[ONUD_ACK_RING];
 	uint32_t ack_head;
 	uint32_t ack_count;
 
-	struct pkt_slot latest_telem;
 	struct pkt_slot latest_meta;
 	struct ipc_client clients[ONUD_MAX_CLIENTS];
 };
@@ -110,8 +111,8 @@ size_t ring_format_history(const struct onud_state *s, uint32_t limit, bool json
 			   char *buf, size_t cap);
 
 /* proto.c */
-bool proto_json_get_str(const char *json, const char *key, char *out, size_t cap);
-bool proto_json_get_ll(const char *json, const char *key, long long *out);
+bool proto_json_get_str(const char *json, size_t jlen, const char *key, char *out, size_t cap);
+bool proto_json_get_ll(const char *json, size_t jlen, const char *key, long long *out);
 bool proto_validate_json_obj(const char *buf, size_t *len_io);
 bool proto_send_udp(struct onud_state *s, const struct sockaddr_in *dst,
 		    const char *buf, size_t len);

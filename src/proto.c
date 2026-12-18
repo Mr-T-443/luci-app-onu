@@ -9,40 +9,55 @@
 #include <sys/socket.h>
 #include <sys/timex.h>
 
-static const char *json_find_val(const char *json, const char *key)
+static const char *skip_hws(const char *p, const char *end)
+{
+	while (p < end && (*p == ' ' || *p == '\t'))
+		p++;
+	return p;
+}
+
+static const char *json_find_val_n(const char *json, size_t jlen, const char *key,
+				   const char **end_out)
 {
 	char pat[48];
-	size_t plen;
-	const char *p = json;
+	size_t klen = strlen(key), plen;
+	const char *p = json, *end = json + jlen;
 
-	plen = (size_t)snprintf(pat, sizeof(pat), "\"%s\"", key);
-	while ((p = strstr(p, pat)) != NULL) {
-		const char *q = p + plen;
+	if (klen + 3 > sizeof(pat))
+		return NULL;
+	pat[0] = '"';
+	memcpy(pat + 1, key, klen);
+	pat[klen + 1] = '"';
+	plen = klen + 2;
+	while (p < end) {
+		const char *hit = memmem(p, (size_t)(end - p), pat, plen);
+		const char *q;
 
-		while (*q == ' ' || *q == '\t')
-			q++;
-		if (*q == ':') {
-			q++;
-			while (*q == ' ' || *q == '\t')
-				q++;
-			return q;
+		if (!hit)
+			return NULL;
+		q = skip_hws(hit + plen, end);
+		if (q < end && *q == ':') {
+			if (end_out)
+				*end_out = end;
+			return skip_hws(q + 1, end);
 		}
-		p += plen;
+		p = hit + plen;
 	}
 	return NULL;
 }
 
-bool proto_json_get_str(const char *json, const char *key, char *out, size_t cap)
+bool proto_json_get_str(const char *json, size_t jlen, const char *key, char *out, size_t cap)
 {
-	const char *p = json_find_val(json, key);
+	const char *end = NULL;
+	const char *p = json_find_val_n(json, jlen, key, &end);
 	size_t n = 0;
 
 	out[0] = '\0';
-	if (!p || *p != '"')
+	if (!p || p >= end || *p != '"')
 		return false;
 	p++;
-	while (*p && *p != '"' && n + 1 < cap) {
-		if (*p == '\\' && p[1])
+	while (p < end && *p != '"' && n + 1 < cap) {
+		if (*p == '\\' && p + 1 < end)
 			p++;
 		out[n++] = *p++;
 	}
@@ -50,15 +65,35 @@ bool proto_json_get_str(const char *json, const char *key, char *out, size_t cap
 	return n > 0;
 }
 
-bool proto_json_get_ll(const char *json, const char *key, long long *out)
+static bool parse_ll_fast(const char *p, const char *end, long long *out)
 {
-	const char *p = json_find_val(json, key);
-	char *end = NULL;
+	bool neg = false;
+	uint64_t v = 0;
+	const char *start;
 
-	if (!p || (*p != '-' && !isdigit((unsigned char)*p)))
+	if (p < end && *p == '-') {
+		neg = true;
+		p++;
+	}
+	start = p;
+	while (p < end && (unsigned)(*p - '0') <= 9U) {
+		v = v * 10ULL + (uint64_t)(*p - '0');
+		p++;
+	}
+	if (p == start)
 		return false;
-	*out = strtoll(p, &end, 10);
-	return end != p;
+	*out = neg ? -(long long)v : (long long)v;
+	return true;
+}
+
+bool proto_json_get_ll(const char *json, size_t jlen, const char *key, long long *out)
+{
+	const char *end = NULL;
+	const char *p = json_find_val_n(json, jlen, key, &end);
+
+	if (!p || p >= end)
+		return false;
+	return parse_ll_fast(p, end, out);
 }
 
 static bool is_trail_ws(char c)
@@ -68,15 +103,15 @@ static bool is_trail_ws(char c)
 
 static bool is_printable_json(const char *buf, size_t len)
 {
+	const unsigned char *u = (const unsigned char *)buf;
+	unsigned int bad = 0;
 	size_t i;
 
 	for (i = 0; i < len; i++) {
-		unsigned char c = (unsigned char)buf[i];
-
-		if (c < 0x20 || c == 0x7f)
-			return false;
+		unsigned int c = u[i];
+		bad |= (unsigned int)(c < 0x20U) | (unsigned int)(c == 0x7fU);
 	}
-	return true;
+	return bad == 0;
 }
 
 bool proto_validate_json_obj(const char *buf, size_t *len_io)
@@ -153,14 +188,15 @@ void proto_send_time_set(struct onud_state *s, uint64_t now_ms)
 	}
 }
 
-static void handle_time_req(struct onud_state *s, const char *json,
+static void handle_time_req(struct onud_state *s, const char *json, size_t jlen,
 			    const struct sockaddr_in *src, int64_t rx_wall_ms)
 {
 	long long id = 0, t1 = 0;
 	char buf[256];
 	int n;
 
-	if (!proto_json_get_ll(json, "id", &id) || !proto_json_get_ll(json, "t1_ms", &t1)) {
+	if (!proto_json_get_ll(json, jlen, "id", &id) ||
+	    !proto_json_get_ll(json, jlen, "t1_ms", &t1)) {
 		s->st.rx_bad_pkt++;
 		return;
 	}
@@ -173,17 +209,17 @@ static void handle_time_req(struct onud_state *s, const char *json,
 		s->st.tx_time_rsp++;
 }
 
-static void detect_onu_reboot(struct onud_state *s, const char *json, uint64_t now_ms)
+static void detect_onu_reboot(struct onud_state *s, const char *json, size_t jlen, uint64_t now_ms)
 {
 	long long seq = 0, up = 0;
 	bool rebooted = false;
 
-	if (proto_json_get_ll(json, "seq", &seq) && seq > 0) {
+	if (proto_json_get_ll(json, jlen, "seq", &seq) && seq > 0) {
 		if (s->st.last_seq > 2 && (uint64_t)seq < s->st.last_seq)
 			rebooted = true;
 		s->st.last_seq = (uint64_t)seq;
 	}
-	if (proto_json_get_ll(json, "up", &up) && up >= 0) {
+	if (proto_json_get_ll(json, jlen, "up", &up) && up >= 0) {
 		if (s->st.last_up_s > 10 && (uint64_t)up + 5 < s->st.last_up_s)
 			rebooted = true;
 		s->st.last_up_s = (uint64_t)up;
@@ -194,57 +230,68 @@ static void detect_onu_reboot(struct onud_state *s, const char *json, uint64_t n
 	}
 }
 
+static void dispatch_telem_pkt(struct onud_state *s, const char *raw, size_t len,
+			       uint64_t now_ms, int64_t rx_wall_ms)
+{
+	s->st.rx_telem++;
+	s->st.last_telem_mono_ms = now_ms;
+	detect_onu_reboot(s, raw, len, now_ms);
+	ring_push_telem(s, raw, len, (uint64_t)rx_wall_ms);
+	s->state_dirty = true;
+}
+
+static void dispatch_typed_pkt(struct onud_state *s, const char *ptype,
+			       const char *raw, size_t len, const struct sockaddr_in *src,
+			       uint64_t now_ms, int64_t rx_wall_ms)
+{
+	char ack_id[32] = "";
+
+	if (strcmp(ptype, "time_req") == 0) {
+		handle_time_req(s, raw, len, src, rx_wall_ms);
+	} else if (strcmp(ptype, "telem") == 0) {
+		dispatch_telem_pkt(s, raw, len, now_ms, rx_wall_ms);
+	} else if (strcmp(ptype, "meta") == 0) {
+		s->st.rx_meta++;
+		ring_set_meta(s, raw, len, (uint64_t)rx_wall_ms);
+		s->state_dirty = true;
+	} else if (strcmp(ptype, "ack") == 0) {
+		s->st.rx_ack++;
+		ring_push_ack(s, raw, len, (uint64_t)rx_wall_ms);
+		(void)proto_json_get_str(raw, len, "id", ack_id, sizeof(ack_id));
+		ipc_notify_ack(s, ack_id, raw, len);
+		s->state_dirty = true;
+	} else {
+		s->st.rx_bad_pkt++;
+	}
+}
+
 void proto_handle_udp(struct onud_state *s, const char *raw, size_t len,
 		      const struct sockaddr_in *src, uint64_t now_ms, int64_t rx_wall_ms)
 {
-	char buf[ONUD_MAX_PKT];
-	char ptype[24] = "", ack_id[32] = "";
+	char ptype[24] = "";
 
 	if (s->cfg.strict_ip && src->sin_addr.s_addr != s->onu_ip_be) {
 		s->st.rx_bad_src++;
 		return;
 	}
-	if (len >= sizeof(buf)) {
+	if (!proto_validate_json_obj(raw, &len)) {
 		s->st.rx_bad_pkt++;
 		return;
 	}
-	memcpy(buf, raw, len);
-	buf[len] = '\0';
-	if (!proto_validate_json_obj(buf, &len)) {
-		s->st.rx_bad_pkt++;
-		return;
-	}
-	buf[len] = '\0';
 	s->peer_seen = true;
 	s->peer_port = ntohs(src->sin_port);
 	s->st.last_rx_mono_ms = now_ms;
 	s->st.last_rx_wall_ms = (uint64_t)rx_wall_ms;
 
-	if (!proto_json_get_str(buf, "t", ptype, sizeof(ptype))) {
+	if (len >= 13 && memcmp(raw, "{\"t\":\"telem\",", 13) == 0) {
+		dispatch_telem_pkt(s, raw, len, now_ms, rx_wall_ms);
+		return;
+	}
+	if (!proto_json_get_str(raw, len, "t", ptype, sizeof(ptype))) {
 		s->st.rx_bad_pkt++;
 		return;
 	}
-	if (strcmp(ptype, "time_req") == 0) {
-		handle_time_req(s, buf, src, rx_wall_ms);
-	} else if (strcmp(ptype, "telem") == 0) {
-		s->st.rx_telem++;
-		s->st.last_telem_mono_ms = now_ms;
-		detect_onu_reboot(s, buf, now_ms);
-		ring_push_telem(s, buf, len, (uint64_t)rx_wall_ms);
-		s->state_dirty = true;
-	} else if (strcmp(ptype, "meta") == 0) {
-		s->st.rx_meta++;
-		ring_set_meta(s, buf, len, (uint64_t)rx_wall_ms);
-		s->state_dirty = true;
-	} else if (strcmp(ptype, "ack") == 0) {
-		s->st.rx_ack++;
-		ring_push_ack(s, buf, len, (uint64_t)rx_wall_ms);
-		(void)proto_json_get_str(buf, "id", ack_id, sizeof(ack_id));
-		ipc_notify_ack(s, ack_id, buf, len);
-		s->state_dirty = true;
-	} else {
-		s->st.rx_bad_pkt++;
-	}
+	dispatch_typed_pkt(s, ptype, raw, len, src, now_ms, rx_wall_ms);
 }
 
 static bool cmd_is_allowed(const char *cmd)
@@ -263,39 +310,44 @@ static bool cmd_is_allowed(const char *cmd)
 	return false;
 }
 
-static bool extract_bool_opt(const char *json, const char *key, int *val)
+static bool extract_bool_opt(const char *json, size_t jlen, const char *key, int *val)
 {
-	const char *p = json_find_val(json, key);
+	const char *end = NULL;
+	const char *p = json_find_val_n(json, jlen, key, &end);
 
-	if (!p)
+	if (!p || p >= end)
 		return false;
-	if (strncmp(p, "true", 4) == 0 || *p == '1') {
+	if ((size_t)(end - p) >= 4 && memcmp(p, "true", 4) == 0) {
 		*val = 1;
 		return true;
 	}
-	if (strncmp(p, "false", 5) == 0 || *p == '0') {
+	if (*p == '1') {
+		*val = 1;
+		return true;
+	}
+	if (((size_t)(end - p) >= 5 && memcmp(p, "false", 5) == 0) || *p == '0') {
 		*val = 0;
 		return true;
 	}
 	return false;
 }
 
-static size_t append_cmd_extras(const char *req, char *out, size_t cap, size_t pos)
+static size_t append_cmd_extras(const char *req, size_t rlen, char *out, size_t cap, size_t pos)
 {
 	long long v = 0;
 	int bv = 0;
 
-	if (proto_json_get_ll(req, "ms", &v))
+	if (proto_json_get_ll(req, rlen, "ms", &v))
 		pos += (size_t)snprintf(out + pos, cap - pos, ",\"ms\":%lld", v);
-	if (proto_json_get_ll(req, "slot", &v))
+	if (proto_json_get_ll(req, rlen, "slot", &v))
 		pos += (size_t)snprintf(out + pos, cap - pos, ",\"slot\":%lld", v);
-	if (proto_json_get_ll(req, "epoch", &v))
+	if (proto_json_get_ll(req, rlen, "epoch", &v))
 		pos += (size_t)snprintf(out + pos, cap - pos, ",\"epoch\":%lld", v);
-	if (proto_json_get_ll(req, "stratum", &v))
+	if (proto_json_get_ll(req, rlen, "stratum", &v))
 		pos += (size_t)snprintf(out + pos, cap - pos, ",\"stratum\":%lld", v);
-	if (extract_bool_opt(req, "enable", &bv))
+	if (extract_bool_opt(req, rlen, "enable", &bv))
 		pos += (size_t)snprintf(out + pos, cap - pos, ",\"enable\":%s", bv ? "true" : "false");
-	if (extract_bool_opt(req, "confirm", &bv))
+	if (extract_bool_opt(req, rlen, "confirm", &bv))
 		pos += (size_t)snprintf(out + pos, cap - pos, ",\"confirm\":%s", bv ? "true" : "false");
 	return pos;
 }
@@ -305,9 +357,9 @@ bool proto_send_cmd_json(struct onud_state *s, const char *req_json,
 {
 	char cmd[32] = "", out[512];
 	struct sockaddr_in dst = onu_dest_sa(s);
-	size_t pos;
+	size_t rlen = strlen(req_json), pos;
 
-	if (!proto_json_get_str(req_json, "cmd", cmd, sizeof(cmd)) || !cmd_is_allowed(cmd)) {
+	if (!proto_json_get_str(req_json, rlen, "cmd", cmd, sizeof(cmd)) || !cmd_is_allowed(cmd)) {
 		snprintf(err, err_cap, "unsupported command");
 		return false;
 	}
@@ -315,14 +367,14 @@ bool proto_send_cmd_json(struct onud_state *s, const char *req_json,
 	snprintf(id_out, id_cap, "r%u", s->cmd_seq);
 	pos = (size_t)snprintf(out, sizeof(out), "{\"t\":\"cmd\",\"id\":\"%s\",\"cmd\":\"%s\"",
 			       id_out, cmd);
-	if (strcmp(cmd, "set_time") == 0 && !json_find_val(req_json, "epoch")) {
+	if (strcmp(cmd, "set_time") == 0 && !json_find_val_n(req_json, rlen, "epoch", NULL)) {
 		int64_t wms = onud_wall_ms();
 		pos += (size_t)snprintf(out + pos, sizeof(out) - pos,
 					",\"epoch\":%lld,\"ms\":%lld,\"stratum\":%u",
 					(long long)(wms / 1000LL), (long long)(wms % 1000LL),
 					(unsigned)local_stratum());
 	} else {
-		pos = append_cmd_extras(req_json, out, sizeof(out), pos);
+		pos = append_cmd_extras(req_json, rlen, out, sizeof(out), pos);
 	}
 	if (s->cfg.token[0])
 		pos += (size_t)snprintf(out + pos, sizeof(out) - pos, ",\"tok\":\"%s\"", s->cfg.token);
