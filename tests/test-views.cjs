@@ -17,17 +17,9 @@ function makeEl(tag, attrs, children) {
 function loadLuciModule(filePath, rpcImpl) {
 	const code = fs.readFileSync(filePath, 'utf8');
 	let exported = null;
-	const sandbox = {
-		_: (s) => s,
-		E: makeEl,
-		document: {
-			createElementNS: (ns, tag) => makeEl(tag, { xmlns: ns }, [])
-		},
+	const mods = {
 		dom: {
 			content: (el, kids) => { el.children = Array.isArray(kids) ? kids : [kids]; return el; }
-		},
-		L: {
-			resolveDefault: (p, def) => Promise.resolve(p).catch(() => def)
 		},
 		view: { extend: (obj) => { exported = obj; return obj; } },
 		baseclass: { extend: (obj) => { exported = obj; return obj; } },
@@ -54,9 +46,25 @@ function loadLuciModule(filePath, rpcImpl) {
 			NamedSection: function() {},
 			Flag: function() {},
 			Value: function() {}
+		}
+	};
+	const sandbox = {
+		_: (s) => s,
+		E: makeEl,
+		document: {
+			createElementNS: (ns, tag) => makeEl(tag, { xmlns: ns }, [])
+		},
+		L: {
+			resolveDefault: (p, def) => Promise.resolve(p).catch(() => def)
 		},
 		Promise, Date, Math, Number, String, Array, Object, JSON, isNaN, URL, Blob: function() {}
 	};
+	for (const m of code.matchAll(/^['"]require\s+([A-Za-z0-9_.-]+)['"];?$/gm)) {
+		const name = m[1];
+		if (!mods[name])
+			throw new Error(`Unknown LuCI module required in ${filePath}: ${name}`);
+		sandbox[name] = mods[name];
+	}
 	const wrapped = `(function(){\n${code}\n})()`;
 	vm.runInNewContext(wrapped, sandbox, { filename: filePath });
 	return { mod: exported, sandbox };
