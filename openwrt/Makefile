@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-onu
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -57,6 +57,7 @@ define Package/luci-app-onu/install
 	$(INSTALL_DATA) $(CURDIR)/../root/usr/share/rpcd/acl.d/luci-app-onu.json $(1)/usr/share/rpcd/acl.d/luci-app-onu.json
 	$(INSTALL_DATA) $(CURDIR)/../root/usr/share/luci/menu.d/luci-app-onu.json $(1)/usr/share/luci/menu.d/luci-app-onu.json
 	$(INSTALL_DATA) $(CURDIR)/../htdocs/luci-static/resources/view/status/onu/dashboard.js $(1)/www/luci-static/resources/view/status/onu/dashboard.js
+	$(INSTALL_DATA) $(CURDIR)/../htdocs/luci-static/resources/view/status/onu/onu.css $(1)/www/luci-static/resources/view/status/onu/onu.css
 	$(INSTALL_DATA) $(CURDIR)/../htdocs/luci-static/resources/view/status/onu/config.js $(1)/www/luci-static/resources/view/status/onu/config.js
 	$(INSTALL_DATA) $(CURDIR)/../htdocs/luci-static/resources/view/status/include/25_onu.js $(1)/www/luci-static/resources/view/status/include/25_onu.js
 endef

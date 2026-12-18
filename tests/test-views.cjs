@@ -8,6 +8,8 @@ function makeEl(tag, attrs, children) {
 	return {
 		tag,
 		attrs: attrs || {},
+		style: {},
+		className: (attrs && attrs.class) || '',
 		children: Array.isArray(children) ? children : (children != null ? [children] : []),
 		setAttribute(k, v) { this.attrs[k] = String(v); },
 		appendChild(c) { this.children.push(c); }
@@ -48,13 +50,18 @@ function loadLuciModule(filePath, rpcImpl) {
 			Value: function() {}
 		}
 	};
+	const headEl = makeEl('head', {}, []);
 	const sandbox = {
 		_: (s) => s,
 		E: makeEl,
 		document: {
+			getElementById: () => null,
+			querySelector: (sel) => (sel === 'head' ? headEl : null),
 			createElementNS: (ns, tag) => makeEl(tag, { xmlns: ns }, [])
 		},
 		L: {
+			env: { resource_version: 'test' },
+			resource: (p) => '/luci-static/resources/' + p,
 			resolveDefault: (p, def) => Promise.resolve(p).catch(() => def)
 		},
 		Promise, Date, Math, Number, String, Array, Object, JSON, isNaN, URL, Blob: function() {}
