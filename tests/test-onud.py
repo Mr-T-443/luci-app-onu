@@ -43,6 +43,37 @@ def main() -> int:
         onu.settimeout(2.0)
         onu_port = onu.getsockname()[1]
 
+        mock_sys = st_dir / "sysmock"
+        for idx, (ifn, spd, rx_b, tx_b, tmp_mc, vcc_mv, bias_ma, tx_uw, rx_uw) in enumerate([
+            ("sfp1", 2500, 100000, 200000, 46800, 3230, 15, 1621, 7),
+            ("sfp2", 1000, 50000, 90000, 51400, 3350, 13, 280, 500),
+        ], start=1):
+            nd = mock_sys / f"sys/class/net/{ifn}"
+            (nd / "statistics").mkdir(parents=True, exist_ok=True)
+            (nd / "operstate").write_text("up\n")
+            (nd / "carrier").write_text("1\n")
+            (nd / "speed").write_text(f"{spd}\n")
+            (nd / "duplex").write_text("full\n")
+            (nd / "mtu").write_text("1500\n")
+            (nd / "carrier_changes").write_text("3\n")
+            (nd / "address").write_text("02:00:00:00:00:01\n")
+            (nd / "statistics/rx_bytes").write_text(f"{rx_b}\n")
+            (nd / "statistics/tx_bytes").write_text(f"{tx_b}\n")
+            (nd / "statistics/rx_packets").write_text("100\n")
+            (nd / "statistics/tx_packets").write_text("200\n")
+            for k in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped"):
+                (nd / f"statistics/{k}").write_text("0\n")
+            hw = mock_sys / f"sys/devices/platform/sfp-{idx}/hwmon/hwmon{idx}"
+            hw.mkdir(parents=True, exist_ok=True)
+            (hw / "temp1_input").write_text(f"{tmp_mc}\n")
+            (hw / "in0_input").write_text(f"{vcc_mv}\n")
+            (hw / "curr1_input").write_text(f"{bias_ma}\n")
+            (hw / "power1_input").write_text(f"{tx_uw}\n")
+            (hw / "power2_input").write_text(f"{rx_uw}\n")
+            dbg = mock_sys / f"sys/kernel/debug/sfp-{idx}"
+            dbg.mkdir(parents=True, exist_ok=True)
+            (dbg / "state").write_text("Module state: present\nMain state: link_up\nSignalling rate: 1250 kBd\nmoddef0: 1\n")
+
         proc = subprocess.Popen(
             [
                 binary,
@@ -53,7 +84,10 @@ def main() -> int:
                 "-T", str(tok_path),
                 "-H", "64",
                 "-O", "5",
-                "-S", "3600",
+                "-S", "300",
+                "-I", "sfp1 sfp2",
+                "-F", "1",
+                "-R", str(mock_sys),
                 "-s", str(st_dir),
             ],
             stdout=subprocess.PIPE,
@@ -99,10 +133,15 @@ def main() -> int:
             assert st["online"] is True and st["history_count"] == 5
             assert st["meta"]["fw"] == "openwrt-rtl9602c-headless-epon-test"
             assert st["telem"]["seq"] == 5
+            assert len(st["sfp"]) == 2 and st["sfp"][1]["name"] == "sfp2"
+            assert st["sfp"][1]["speed"] == 1000 and st["sfp"][1]["ddm"]["ok"] == 1
+            assert abs(st["sfp"][1]["ddm"]["b"] - 13.0) < 0.01
+            assert abs(st["sfp"][1]["ddm"]["t"] - 51.4) < 0.05
             assert "s3cr3t" not in state_path.read_text(encoding="utf-8"), "token leaked into state.json!"
 
             hist = json.loads(run_ctl(binary, sock_path, "history 3"))
             assert len(hist["samples"]) == 3 and hist["samples"][-1]["seq"] == 5
+            assert "sfp2" in hist["sfp"] and len(hist["sfp"]["sfp2"]) >= 1
             exported = run_ctl(binary, sock_path, "export 5").strip().splitlines()
             assert len(exported) == 5 and json.loads(exported[0])["seq"] == 1
             print("  [PASS] telemetry ring buffer, state.json privacy, history & JSONL export")

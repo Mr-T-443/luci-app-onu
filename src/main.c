@@ -31,7 +31,9 @@ static void cfg_defaults(struct onud_cfg *c)
 	snprintf(c->state_dir, sizeof(c->state_dir), "/var/run/onu");
 	c->history_cap = ONUD_DEF_HISTORY;
 	c->offline_ms = 10000U;
-	c->time_push_s = 3600U;
+	c->time_push_s = 300U;
+	snprintf(c->sfp_ifaces, sizeof(c->sfp_ifaces), "sfp1 sfp2");
+	c->sfp_poll_s = 2U;
 	c->strict_ip = true;
 }
 
@@ -67,6 +69,19 @@ static void apply_opt_net(struct onud_cfg *c, int opt, const char *arg)
 		c->strict_ip = false;
 }
 
+static void apply_opt_sfp(struct onud_cfg *c, int opt, const char *arg)
+{
+	if (opt == 'I')
+		snprintf(c->sfp_ifaces, sizeof(c->sfp_ifaces), "%s", arg);
+	else if (opt == 'F') {
+		unsigned long v = strtoul(arg, NULL, 10);
+		c->sfp_poll_s = (v >= 1 && v <= 60) ? (uint32_t)v : 2U;
+	} else if (opt == 'R')
+		snprintf(c->sys_root, sizeof(c->sys_root), "%s", arg);
+	else
+		apply_opt_net(c, opt, arg);
+}
+
 static void apply_opt(struct onud_cfg *c, int opt, const char *arg)
 {
 	if (opt == 't')
@@ -82,7 +97,7 @@ static void apply_opt(struct onud_cfg *c, int opt, const char *arg)
 	else if (opt == 'S')
 		c->time_push_s = (uint32_t)strtoul(arg, NULL, 10);
 	else
-		apply_opt_net(c, opt, arg);
+		apply_opt_sfp(c, opt, arg);
 }
 
 static bool init_udp_socket(struct onud_state *s)
@@ -139,24 +154,30 @@ static void drain_udp(struct onud_state *s, uint64_t now_ms)
 	}
 }
 
+static uint64_t clamp_deadline(uint64_t best, uint64_t due_ms, uint64_t now_ms)
+{
+	if (due_ms <= now_ms)
+		return 10ULL;
+	return (due_ms - now_ms < best) ? (due_ms - now_ms) : best;
+}
+
 static int next_timeout_ms(const struct onud_state *s, uint64_t now_ms)
 {
 	uint64_t best = 5000ULL;
 	int i;
 
 	for (i = 0; i < ONUD_MAX_CLIENTS; i++) {
-		if (s->clients[i].fd >= 0 && s->clients[i].deadline_ms > now_ms) {
-			uint64_t d = s->clients[i].deadline_ms - now_ms;
-			if (d < best)
-				best = d;
-		} else if (s->clients[i].fd >= 0) {
-			return 10;
-		}
+		if (s->clients[i].fd >= 0)
+			best = clamp_deadline(best, s->clients[i].deadline_ms, now_ms);
 	}
 	if (s->st.last_rx_mono_ms > 0) {
 		uint64_t off_at = s->st.last_rx_mono_ms + s->cfg.offline_ms + 50ULL;
-		if (off_at > now_ms && off_at - now_ms < best)
-			best = off_at - now_ms;
+		if (off_at > now_ms)
+			best = clamp_deadline(best, off_at, now_ms);
+	}
+	if (s->sfp_count > 0 && s->cfg.sfp_poll_s > 0) {
+		uint64_t sfp_at = s->st.last_sfp_mono_ms + (uint64_t)s->cfg.sfp_poll_s * 1000ULL;
+		best = clamp_deadline(best, sfp_at, now_ms);
 	}
 	return (int)best;
 }
@@ -197,6 +218,9 @@ static void maintenance_tick(struct onud_state *s, uint64_t now_ms)
 	if (s->cfg.time_push_s > 0 && is_online &&
 	    now_ms >= s->st.last_push_mono_ms + (uint64_t)s->cfg.time_push_s * 1000ULL)
 		proto_send_time_set(s, now_ms);
+	if (s->sfp_count > 0 && s->cfg.sfp_poll_s > 0 &&
+	    now_ms >= s->st.last_sfp_mono_ms + (uint64_t)s->cfg.sfp_poll_s * 1000ULL)
+		sfp_poll_all(s, now_ms);
 	if (s->state_dirty || (was_online && !is_online))
 		(void)ipc_write_state_file(s, now_ms);
 }
@@ -239,7 +263,8 @@ int main(int argc, char **argv)
 	cfg_defaults(&st.cfg);
 	st.udp_fd = -1;
 	st.unix_fd = -1;
-	while ((opt = getopt(argc, argv, "l:p:o:P:t:T:H:s:O:S:aC:")) != -1) {
+	st.ioctl_fd = -1;
+	while ((opt = getopt(argc, argv, "l:p:o:P:t:T:H:s:O:S:I:F:R:aC:")) != -1) {
 		if (opt == 'C')
 			client_sock = optarg;
 		else
@@ -252,10 +277,11 @@ int main(int argc, char **argv)
 	snprintf(st.cfg.state_path, sizeof(st.cfg.state_path), "%s/state.json", st.cfg.state_dir);
 	snprintf(st.cfg.state_tmp, sizeof(st.cfg.state_tmp), "%s/.state.tmp", st.cfg.state_dir);
 
-	if (!ring_init(&st, st.cfg.history_cap) || !init_udp_socket(&st) || !ipc_init(&st)) {
+	if (!ring_init(&st, st.cfg.history_cap) || !sfp_init(&st) || !init_udp_socket(&st) || !ipc_init(&st)) {
 		ipc_close(&st);
 		if (st.udp_fd >= 0)
 			close(st.udp_fd);
+		sfp_free(&st);
 		ring_free(&st);
 		return 1;
 	}
@@ -264,12 +290,14 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_sig);
 	st.st.start_mono_ms = onud_mono_ms();
 	st.st.last_push_mono_ms = st.st.start_mono_ms;
+	sfp_poll_all(&st, st.st.start_mono_ms);
 	(void)ipc_write_state_file(&st, st.st.start_mono_ms);
 
 	run_loop(&st);
 
 	ipc_close(&st);
 	close(st.udp_fd);
+	sfp_free(&st);
 	ring_free(&st);
 	return 0;
 }

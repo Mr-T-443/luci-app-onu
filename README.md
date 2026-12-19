@@ -32,3 +32,9 @@ Measured over `50,000` real-schema `775 B` telemetry UDP frames + `5,000` state 
 ```sh
 make audit   # ASan/UBSan + release builds, end-to-end UDP/IPC tests, JS view tests, cppcheck, lizard -C 10, actionlint
 ```
+
+## Host SFP Cage Monitoring (`sfp1` & `sfp2`) & LuCI Refresh
+
+* **Direct Kernel SFP Telemetry (`src/sfp.c`):** `onud` natively reads SFF-8472 A0h/A2h EEPROM identity, factory thresholds, and live 22-byte DDM via `SIOCETHTOOL` (`ETHTOOL_GMODULEINFO` / `ETHTOOL_GMODULEEEPROM`, with automatic `/sys/devices/platform/sfp-N/hwmon` fallback), `/sys/class/net/sfp*` link/throughput/error counters, and `/sys/kernel/debug/sfp-N/state` (signalling rate, module/main state, `moddef0`) — zero `ethtool` binary or `libm` dependency.
+* **Native LuCI Refresh Integration:** By default (`ui_refresh_s = 0`), the dashboard calls `poll.add(fn)` without a hardcoded interval so it automatically obeys OpenWrt LuCI's global refresh interval (`L.env.pollinterval`) and top-bar **Auto Refresh** toggle. A custom override (`1..60` s) is configurable under **Status → SFP ONU → Configuration → Clock & WebUI**.
+* **SFF-8472 Laser Bias Normalization & Clock Drift:** Normalizes legacy 1000× bias telemetry (`15100 → 15.100 mA`) for backward compatibility with older stick builds, and sets default periodic `time_push_s = 300` s (5 min) to keep RTL9602C wall-clock drift under 1 s.

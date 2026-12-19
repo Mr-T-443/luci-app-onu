@@ -53,7 +53,8 @@ function read_status() {
 		daemon: null,
 		meta: null,
 		telem: null,
-		acks: []
+		acks: [],
+		sfp: []
 	};
 }
 
@@ -98,7 +99,7 @@ const methods = {
 		call: function(request) {
 			const lim = clamp_limit(request.args?.limit, 300);
 			const parsed = parse_json_safe(run_ctl(`history ${lim}`));
-			return parsed ?? { samples: [] };
+			return parsed ?? { samples: [], sfp: {} };
 		}
 	},
 

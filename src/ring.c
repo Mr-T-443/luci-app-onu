@@ -218,6 +218,9 @@ size_t ring_format_state_json(const struct onud_state *s, uint64_t now_ms, char 
 	fmt_opt_slot(&b, s->hist ? &s->hist[s->latest_telem_idx] : NULL, s->has_telem);
 	JB_LIT(&b, ",\"acks\":");
 	fmt_acks_json(&b, s);
+	JB_LIT(&b, ",\"sfp_poll_s\":"); jb_u64(&b, s->cfg.sfp_poll_s);
+	JB_LIT(&b, ",\"sfp\":");
+	b.len += sfp_format_json(s, b.buf + b.len, b.cap - b.len);
 	JB_LIT(&b, "}\n");
 	return b.len;
 }
@@ -245,18 +248,19 @@ size_t ring_format_history(const struct onud_state *s, uint32_t limit, bool json
 			   char *buf, size_t cap)
 {
 	struct jbuf b = { buf, cap, 0 };
-	uint32_t cnt = s->hist_count;
+	uint32_t cnt = (limit > 0 && limit < s->hist_count) ? limit : s->hist_count;
 
 	if (!buf || cap < 32)
 		return 0;
 	buf[0] = '\0';
-	if (limit > 0 && limit < cnt)
-		cnt = limit;
 	if (json_wrap)
 		JB_LIT(&b, "{\"samples\":[");
-	if (s->hist && s->hist_cap > 0 && cnt > 0)
+	if (s->hist && cnt > 0)
 		append_history_entries(&b, s, cnt, json_wrap);
-	if (json_wrap)
-		JB_LIT(&b, "]}\n");
+	if (json_wrap) {
+		JB_LIT(&b, "],\"sfp\":");
+		b.len += sfp_format_history_json(s, limit, b.buf + b.len, b.cap - b.len);
+		JB_LIT(&b, "}\n");
+	}
 	return b.len;
 }

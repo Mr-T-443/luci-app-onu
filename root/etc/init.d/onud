@@ -12,6 +12,7 @@ TOK_FILE=/var/run/onu/.token
 start_service() {
 	local enabled listen_addr listen_port onu_ip onu_port token
 	local history_size offline_timeout_s time_push_s manage_firewall fw_zone
+	local sfp_poll_enable sfp_ifaces sfp_poll_s
 
 	config_load onu
 	config_get_bool enabled main enabled 1
@@ -24,9 +25,14 @@ start_service() {
 	config_get token main token ''
 	config_get history_size main history_size '300'
 	config_get offline_timeout_s main offline_timeout_s '10'
-	config_get time_push_s main time_push_s '3600'
+	config_get time_push_s main time_push_s '300'
+	config_get_bool sfp_poll_enable main sfp_poll_enable 1
+	config_get sfp_ifaces main sfp_ifaces 'sfp1 sfp2'
+	config_get sfp_poll_s main sfp_poll_s '2'
 	config_get_bool manage_firewall main manage_firewall 1
 	config_get fw_zone main fw_zone 'wan'
+
+	[ "$sfp_poll_enable" -eq 1 ] || sfp_ifaces=''
 
 	mkdir -p "$STATE_DIR"
 	chmod 755 "$STATE_DIR"
@@ -44,6 +50,8 @@ start_service() {
 		-H "$history_size" \
 		-O "$offline_timeout_s" \
 		-S "$time_push_s" \
+		-I "$sfp_ifaces" \
+		-F "$sfp_poll_s" \
 		-s "$STATE_DIR"
 	[ -n "$token" ] && procd_append_param command -T "$TOK_FILE"
 	procd_set_param respawn 3600 5 5

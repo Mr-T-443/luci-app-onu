@@ -4,6 +4,7 @@
 'require rpc';
 'require poll';
 'require ui';
+'require uci';
 
 var callStatus = rpc.declare({ object: 'luci.onu', method: 'status', expect: {} });
 var callHistory = rpc.declare({ object: 'luci.onu', method: 'history', params: ['limit'], expect: {} });
@@ -31,19 +32,22 @@ function loadStylesheet() {
 }
 
 function at(arr, idx, def) {
-	if (!Array.isArray(arr) || arr[idx] == null)
-		return def;
-	return arr[idx];
+	return (Array.isArray(arr) && arr[idx] != null) ? arr[idx] : def;
 }
 
 function prop(obj, key, def) {
-	if (!obj || obj[key] == null)
-		return def;
-	return obj[key];
+	return (obj && obj[key] != null) ? obj[key] : def;
 }
 
 function hex(v) {
 	return '0x' + Number(v || 0).toString(16);
+}
+
+function normBiasMa(v) {
+	if (v == null || isNaN(v))
+		return null;
+	var n = Number(v);
+	return (n > 500) ? (n / 1000) : n;
 }
 
 function fmtNum(v, dec, unit) {
@@ -66,15 +70,14 @@ function fmtBytes(b) {
 }
 
 function fmtRate(kbps) {
-	if (kbps == null)
+	if (kbps == null || isNaN(kbps))
 		return '—';
-	if (kbps >= 1000)
-		return (kbps / 1000).toFixed(2) + ' Mbps';
-	return kbps + ' kbps';
+	var n = Number(kbps);
+	return (n >= 1000) ? ((n / 1000).toFixed(2) + ' Mbps') : (Math.round(n) + ' kbps');
 }
 
 function fmtUptime(s) {
-	if (s == null)
+	if (s == null || isNaN(s))
 		return '—';
 	var d = Math.floor(s / 86400);
 	var h = Math.floor((s % 86400) / 3600);
@@ -193,13 +196,22 @@ function seriesCpu(hist) {
 	return hist.map(function(s) { return at(prop(prop(s, 'sys', null), 'cpu', null), 0, null); });
 }
 
+function seriesSfpIdx(list, idx) {
+	return (list || []).map(function(row) { return at(row, idx, null); });
+}
+
+function seriesSfpRate(list) {
+	return (list || []).map(function(row) { return at(row, 5, 0) + at(row, 6, 0); });
+}
+
 function heroTags(st, t) {
 	var sl = prop(prop(t, 'sys', {}), 'sl', [-1, -1, -1]);
 	var clk = prop(t, 'clk', []);
 	var sw = prop(t, 'sw', {}), swf = prop(sw, 'f', []), sws = prop(sw, 's', []);
 	var on = !!prop(st, 'online', false);
-	var slotCommitted = at(sl, 0, -1) >= 0 && at(sl, 0, -1) === at(sl, 1, -2);
-	var slotTxt = slotCommitted ? ('Slot ' + at(sl, 0, 0) + ' Committed') : ('Slot R' + at(sl, 0, '?') + '/C' + at(sl, 1, '?'));
+	var rSlot = at(sl, 0, -1), cSlot = at(sl, 1, -1);
+	var slotCommitted = rSlot >= 0 && rSlot === cSlot;
+	var slotTxt = (rSlot < 0) ? 'Slot ?' : (slotCommitted ? ('Slot ' + rSlot + ' Committed') : ('Slot R' + rSlot + '/C' + cSlot));
 	var clkTxt = at(clk, 0, 0) ? ('Clock S' + at(clk, 2, 0) + ' • ' + at(clk, 3, 0) + 'ms') : 'Clock Unsynced';
 	var serdesUp = !!at(swf, 0, 0);
 	var serdesTxt = (at(sws, 0, 'serdes') + (serdesUp ? ' UP' : ' DOWN')).toUpperCase();
@@ -211,14 +223,15 @@ function heroTags(st, t) {
 	]);
 }
 
-function renderHero(st, actionsNode) {
+function renderHero(st, actionsNode, refreshLabel) {
 	var t = prop(st, 'telem', {}), m = prop(st, 'meta', {});
 	var sys = prop(t, 'sys', {}), d = prop(m, 'ddm', {});
 	var on = !!prop(st, 'online', false);
 	var title = (prop(d, 'vendor', '') ? (d.vendor + ' ' + prop(d, 'part', '')) : 'SFP ONU Stick').trim();
 	var sub = prop(m, 'fw', 'Waiting for telemetry') + '  •  ' + prop(st, 'onu_ip', '—') + ':' +
 		prop(st, 'onu_port', '—') + '  •  Up ' + fmtUptime(prop(sys, 'up', null)) +
-		'  •  ' + prop(st, 'history_count', 0) + '/' + prop(st, 'history_cap', 300) + ' samples';
+		'  •  ' + prop(st, 'history_count', 0) + '/' + prop(st, 'history_cap', 300) + ' samples' +
+		'  •  ' + refreshLabel;
 
 	return E('div', { class: 'onu-box' }, [
 		E('div', { class: 'onu-hero' }, [
@@ -257,10 +270,10 @@ function renderOpticsKpi(st, hist) {
 	var rxVal = (prop(o, 'rx', null) != null) ? fmtNum(o.rx, 2, 'dBm') : 'No Signal';
 	var txVal = (prop(o, 'tx', null) != null) ? fmtNum(o.tx, 2, 'dBm') : 'Off';
 
-	return widgetBox('Optical Power', pill(badgeTxt, badgeTone), E('div', { class: 'onu-kpi-body' }, [
+	return widgetBox('Optical Power (sfp1 ONU)', pill(badgeTxt, badgeTone), E('div', { class: 'onu-kpi-body' }, [
 		kpiPair('RX Power', rxVal, 'TX Power', txVal),
 		E('div', { class: 'onu-kpi-foot' }, [
-			E('span', {}, 'Laser Bias: ' + fmtNum(prop(o, 'b', null), 2, 'mA')),
+			E('span', {}, 'Laser Bias: ' + fmtNum(normBiasMa(prop(o, 'b', null)), 2, 'mA')),
 			E('span', {}, 'Supply: ' + fmtNum(prop(o, 'v', null), 3, 'V'))
 		]),
 		sparkWidget(seriesOpt(hist, 'rx'), '#4da1c0', -32, -5)
@@ -344,12 +357,16 @@ function renderEponBox(t) {
 }
 
 function opticsFlagPills(fl) {
-	return E('div', { class: 'onu-pill-row' }, [
+	var pills = [
 		flagPill(at(fl, 1, 0), 'RX_LOS', 'RX OK', 'warn', 'ok'),
 		flagPill(at(fl, 2, 0), 'TX_FAULT', 'TX OK', 'err', 'ok'),
 		flagPill(at(fl, 3, 0), 'TX_DIS', 'TX EN', 'warn', 'mut'),
-		pill('Alarms ' + hex(at(fl, 4, 0)), at(fl, 4, 0) ? 'warn' : 'mut')
-	]);
+		pill('Alarms ' + hex(at(fl, 4, 0)), at(fl, 4, 0) ? 'warn' : 'mut'),
+		pill('Warn ' + hex(at(fl, 5, 0)), at(fl, 5, 0) ? 'warn' : 'mut')
+	];
+	if (at(fl, 0, 0))
+		pills.push(pill('SoC Thermal Alarm', 'err'));
+	return E('div', { class: 'onu-pill-row' }, pills);
 }
 
 function renderOpticsBox(t, m) {
@@ -358,26 +375,24 @@ function renderOpticsBox(t, m) {
 	var okLim = !!prop(d, 'lim_ok', 0);
 	var limRx = okLim ? (fmtNum(d.rx_lo, 1, '') + ' .. ' + fmtNum(d.rx_hi, 1, 'dBm')) : '—';
 	var limTx = okLim ? (fmtNum(d.tx_lo, 1, '') + ' .. ' + fmtNum(d.tx_hi, 1, 'dBm')) : '—';
+	var limVB = okLim ? (fmtNum(d.v_lo, 2, '') + ' .. ' + fmtNum(d.v_hi, 2, 'V') +
+		'  •  Bias Max ' + fmtNum(normBiasMa(d.b_hi), 1, 'mA')) : '—';
 	var limT = okLim ? (fmtNum(d.t_lo, 0, '') + ' .. ' + fmtNum(d.t_hi, 0, '°C')) : '—';
 
 	return widgetBox('SFF-8472 Optics & Thresholds', flagPill(prop(o, 'ok', 0), 'DDM OK', 'DDM N/A', 'ok', 'warn'), kvRows([
 		['Transceiver Module', prop(d, 'vendor', '—') + ' ' + prop(d, 'part', '')],
 		['RX / TX Power', fmtNum(prop(o, 'rx', null), 3, 'dBm') + '  /  ' + fmtNum(prop(o, 'tx', null), 3, 'dBm')],
-		['Bias / Voltage', fmtNum(prop(o, 'b', null), 3, 'mA') + '  /  ' + fmtNum(prop(o, 'v', null), 3, 'V')],
+		['Bias / Voltage', fmtNum(normBiasMa(prop(o, 'b', null)), 3, 'mA') + '  /  ' + fmtNum(prop(o, 'v', null), 3, 'V')],
 		['Module / SoC Temp', fmtNum(prop(o, 't', null), 2, '°C') + '  /  ' + fmtNum(prop(o, 'soc', null), 2, '°C') +
 			'  (Max ' + prop(lim, 'max', 95) + '°C, Crit ' + prop(lim, 'crit', 110) + '°C)'],
 		['Optical Flags', opticsFlagPills(fl)],
 		['RX / TX Alarm Range', 'RX ' + limRx + '  •  TX ' + limTx],
-		['Module Temp Range', limT]
+		['Supply / Bias / Temp Limits', limVB + '  •  ' + limT]
 	]), true);
 }
 
 function portCompareRow(label, uniVal, ponVal) {
-	return E('tr', {}, [
-		E('td', {}, label),
-		E('td', {}, uniVal),
-		E('td', {}, ponVal)
-	]);
+	return E('tr', {}, [E('td', {}, label), E('td', {}, uniVal), E('td', {}, ponVal)]);
 }
 
 function renderPortsBox(t) {
@@ -418,26 +433,142 @@ function renderSystemBox(st) {
 		['Watchdog & Respawn', 'OK=' + at(wdt, 0, 0) + ' • Deadline ' + at(wdt, 2, 0) + 's  •  Starts ' +
 			at(rsp, 0, 0) + ' (Fast ' + at(rsp, 1, 0) + ')'],
 		['ONU Wall Clock', fmtEpoch(prop(sys, 'ts', 0)) + '  (' + at(clk, 1, 'udp') + ' S' + at(clk, 2, 0) +
-			', RTT ' + at(clk, 4, 0) + 'ms, Age ' + at(clk, 5, 0) + 's)'],
+			', Off ' + at(clk, 3, 0) + 'ms, RTT ' + at(clk, 4, 0) + 'ms, Age ' + fmtUptime(at(clk, 5, 0)) +
+			', Syncs ' + at(clk, 6, 0) + ')'],
 		['ONU UDP Stream', 'TX ' + at(u, 0, 0) + ' • RX ' + at(u, 2, 0) + ' • Interval ' + at(u, 6, 2000) +
 			'ms • ' + (at(u, 7, 0) ? 'Paused' : 'Streaming')],
-		['Router onud Stats', 'Telem ' + prop(d, 'rx_telem', 0) + ' • TimeRsp ' + prop(d, 'tx_time_rsp', 0) +
-			' • Cmd ' + prop(d, 'tx_cmd', 0) + ' • BadSrc/Pkt ' + prop(d, 'rx_bad_src', 0) + '/' + prop(d, 'rx_bad_pkt', 0)]
+		['Router onud Stats', 'Telem ' + prop(d, 'rx_telem', 0) + ' • TimeRsp/Push ' + prop(d, 'tx_time_rsp', 0) +
+			'/' + prop(d, 'tx_time_set', 0) + ' • Cmd ' + prop(d, 'tx_cmd', 0) +
+			' • BadSrc/Pkt ' + prop(d, 'rx_bad_src', 0) + '/' + prop(d, 'rx_bad_pkt', 0)]
 	]), true);
 }
 
-function renderLargeChartBox(title, unit, dec, values, color, lo, hi) {
+function sfpModuleLabel(p) {
+	var id = prop(p, 'id', {});
+	if (prop(id, 'ok', 0) && prop(id, 'vendor', ''))
+		return (id.vendor + ' ' + prop(id, 'part', '')).trim();
+	return prop(p, 'present', 0) ? 'Inserted (No EEPROM)' : 'Not Present';
+}
+
+function sfpLinkBadge(p) {
+	var up = prop(p, 'state', '') === 'up' && !!prop(p, 'carrier', 0);
+	var spd = prop(p, 'speed', 0);
+	var txt = up ? ((spd > 0 ? (spd + 'M ') : '') + prop(p, 'duplex', '').toUpperCase()).trim() : prop(p, 'state', 'down').toUpperCase();
+	return pill(txt || 'DOWN', up ? 'ok' : 'warn');
+}
+
+function renderHostSfpRow(p) {
+	var d = prop(p, 'ddm', {}), st = prop(p, 'st', []);
+	var ok = !!prop(d, 'ok', 0);
+	var pwr = ok ? (fmtNum(d.rx, 2, 'dBm') + ' / ' + fmtNum(d.tx, 2, 'dBm')) : '—';
+	var bv = ok ? (fmtNum(d.b, 2, 'mA') + ' / ' + fmtNum(d.v, 3, 'V')) : '—';
+	var tmp = ok ? fmtNum(d.t, 1, '°C') : '—';
+	var rate = fmtRate(at(st, 4, 0)) + ' / ' + fmtRate(at(st, 5, 0));
+	var err = (at(st, 8, 0) + at(st, 9, 0)) + ' / ' + (at(st, 10, 0) + at(st, 11, 0));
+	return E('tr', {}, [
+		E('td', {}, prop(p, 'name', '—')),
+		E('td', {}, sfpModuleLabel(p)),
+		E('td', {}, sfpLinkBadge(p)),
+		E('td', {}, pwr),
+		E('td', {}, bv),
+		E('td', {}, tmp),
+		E('td', {}, rate),
+		E('td', {}, err)
+	]);
+}
+
+function renderHostSfpSummary(sfps) {
+	if (!Array.isArray(sfps) || sfps.length === 0)
+		return E('div', {});
+	var names = sfps.map(function(x) { return x.name; }).join(' & ');
+	var tbl = E('table', { class: 'onu-port-tbl' }, [
+		E('tr', {}, [
+			E('th', {}, 'Cage'), E('th', {}, 'Module'), E('th', {}, 'Link'),
+			E('th', {}, 'RX / TX Power'), E('th', {}, 'Bias / VCC'), E('th', {}, 'Temp'),
+			E('th', {}, 'Live RX / TX'), E('th', {}, 'Err / Drop')
+		])
+	].concat(sfps.map(renderHostSfpRow)));
+	return widgetBox('Host Router SFP Cages (' + names + ')', pill(sfps.length + ' cages', 'info'), tbl, true);
+}
+
+function sfpReachStr(id) {
+	var parts = [];
+	if (prop(id, 'smf_km', 0) > 0) parts.push(id.smf_km + ' km SMF');
+	if (prop(id, 'om2_m', 0) > 0) parts.push(id.om2_m + ' m OM2');
+	if (prop(id, 'om1_m', 0) > 0) parts.push(id.om1_m + ' m OM1');
+	return parts.length ? parts.join(' • ') : '—';
+}
+
+function sfpFlagPills(fl) {
+	return E('div', { class: 'onu-pill-row' }, [
+		flagPill(at(fl, 0, 0), 'RX_LOS', 'RX OK', 'warn', 'ok'),
+		flagPill(at(fl, 1, 0), 'TX_FAULT', 'TX OK', 'err', 'ok'),
+		flagPill(at(fl, 2, 0), 'TX_DIS', 'TX EN', 'warn', 'mut'),
+		pill('Alarms ' + hex(at(fl, 3, 0)), at(fl, 3, 0) ? 'warn' : 'mut'),
+		pill('Warn ' + hex(at(fl, 4, 0)), at(fl, 4, 0) ? 'warn' : 'mut')
+	]);
+}
+
+function sfpLimSummary(lim) {
+	if (!prop(lim, 'ok', 0))
+		return '—';
+	return 'RX ' + fmtNum(lim.rx_lo, 1, '') + '..' + fmtNum(lim.rx_hi, 1, 'dBm') +
+		' • TX ' + fmtNum(lim.tx_lo, 1, '') + '..' + fmtNum(lim.tx_hi, 1, 'dBm') +
+		' • Bias ≤' + fmtNum(lim.b_hi, 0, 'mA') + ' • ' + fmtNum(lim.t_lo, 0, '') + '..' + fmtNum(lim.t_hi, 0, '°C');
+}
+
+function renderSfpCageCard(p) {
+	var id = prop(p, 'id', {}), d = prop(p, 'ddm', {});
+	var fl = prop(d, 'fl', []), st = prop(p, 'st', []), dbg = prop(p, 'dbg', []);
+	var tag = prop(p, 'name', 'sfp').toUpperCase();
+	var revStr = prop(id, 'rev', '') ? (' (Rev ' + id.rev + ')') : '';
+	var wlStr = prop(id, 'wl', 0) ? (id.wl + ' nm') : '—';
+	var brStr = prop(id, 'br', 0) ? (id.br + ' Mbps') : '—';
+	var dbgStr = at(dbg, 0, 0) ? (at(dbg, 1, '—') + ' / ' + at(dbg, 2, '—') + ' • ' + at(dbg, 3, 0) + ' kBd • moddef0=' + at(dbg, 4, 0)) : '—';
+	var spdStr = (prop(p, 'speed', 0) > 0 ? (p.speed + ' Mbps ') : '— ') + prop(p, 'duplex', '');
+
+	var idBox = widgetBox(tag + ' — Module & Optical DDM', sfpLinkBadge(p), kvRows([
+		['Transceiver', sfpModuleLabel(p) + revStr],
+		['OUI / Date / Type', prop(id, 'oui', '—') + '  •  ' + prop(id, 'date', '—') + '  •  DDM ' + hex(prop(id, 'ddm_type', 0))],
+		['Optics Spec', prop(id, 'conn', '—') + '  •  ' + wlStr + '  •  ' + brStr + '  •  ' + sfpReachStr(id)],
+		['RX / TX Power', fmtNum(prop(d, 'rx', null), 3, 'dBm') + '  /  ' + fmtNum(prop(d, 'tx', null), 3, 'dBm')],
+		['Bias / Voltage / Temp', fmtNum(prop(d, 'b', null), 3, 'mA') + '  •  ' + fmtNum(prop(d, 'v', null), 3, 'V') + '  •  ' + fmtNum(prop(d, 't', null), 2, '°C')],
+		['DDM Flags', sfpFlagPills(fl)],
+		['Factory Thresholds', sfpLimSummary(prop(d, 'lim', {}))]
+	]), true);
+
+	var linkBox = widgetBox(tag + ' — Host PHY & Traffic', pill('MTU ' + prop(p, 'mtu', 1500), 'mut'), kvRows([
+		['Link State', prop(p, 'state', '—').toUpperCase() + '  •  Carrier ' + (prop(p, 'carrier', 0) ? 'UP' : 'DOWN') + '  •  Changes ' + prop(p, 'cc', 0)],
+		['Speed / Duplex', spdStr],
+		['Kernel SFP Cage', dbgStr],
+		['Live Throughput', 'RX ' + fmtRate(at(st, 4, 0)) + '  /  TX ' + fmtRate(at(st, 5, 0))],
+		['Live Packet Rate', at(st, 6, 0) + ' / ' + at(st, 7, 0) + ' pps'],
+		['Total Bytes', 'RX ' + fmtBytes(at(st, 0, 0)) + '  /  TX ' + fmtBytes(at(st, 1, 0))],
+		['Total Packets / Err / Drop', at(st, 2, 0) + '/' + at(st, 3, 0) + ' pkts  •  Err ' + at(st, 8, 0) + '/' + at(st, 9, 0) + '  •  Drop ' + at(st, 10, 0) + '/' + at(st, 11, 0)]
+	]), true);
+
+	return E('div', { class: 'onu-grid-2' }, [idBox, linkBox]);
+}
+
+function renderSfpPane(sfps) {
+	if (!Array.isArray(sfps) || sfps.length === 0)
+		return widgetBox('Host SFP Cages', pill('Disabled', 'mut'),
+			E('p', {}, 'Host SFP cage monitoring is disabled or no SFP interfaces are configured. Enable it in Configuration -> Host SFP Cages.'), false);
+	return E('div', { class: 'onu-root' }, sfps.map(renderSfpCageCard));
+}
+
+function renderLargeChartBox(title, unit, dec, values, color, lo, hi, rateMode) {
 	var pts = values.filter(function(v) { return v != null && !isNaN(v); });
 	if (pts.length < 2)
 		return widgetBox(title, pill('Waiting', 'mut'), E('div', { class: 'onu-spark-empty' }, 'Collecting samples...'), false);
 	var built = buildAreaSvg(pts, 460, 150, color, lo, hi, true);
-	var sum = pts.reduce(function(a, b) { return a + b; }, 0);
-	var avg = sum / pts.length;
+	var avg = pts.reduce(function(a, b) { return a + b; }, 0) / pts.length;
 	var cur = pts[pts.length - 1];
 	var mn = Math.min.apply(null, pts), mx = Math.max.apply(null, pts);
 	var mid = (built.min + built.max) / 2;
+	var fmt = function(v) { return rateMode ? fmtRate(v) : fmtNum(v, dec, unit); };
 
-	return widgetBox(title, pill(fmtNum(cur, dec, unit), 'info'), E('div', {}, [
+	return widgetBox(title, pill(fmt(cur), 'info'), E('div', {}, [
 		E('div', { class: 'onu-chart-wrap' }, [
 			E('div', { class: 'onu-chart-axis' }, [
 				E('span', {}, fmtNum(built.max, dec, '')),
@@ -447,21 +578,32 @@ function renderLargeChartBox(title, unit, dec, values, color, lo, hi) {
 			E('div', { class: 'onu-chart-canvas' }, [built.svg])
 		]),
 		E('div', { class: 'onu-chart-stats' }, [
-			E('span', {}, ['Min: ', E('strong', {}, fmtNum(mn, dec, unit))]),
-			E('span', {}, ['Avg: ', E('strong', {}, fmtNum(avg, dec, unit))]),
-			E('span', {}, ['Max: ', E('strong', {}, fmtNum(mx, dec, unit))]),
+			E('span', {}, ['Min: ', E('strong', {}, fmt(mn))]),
+			E('span', {}, ['Avg: ', E('strong', {}, fmt(avg))]),
+			E('span', {}, ['Max: ', E('strong', {}, fmt(mx))]),
 			E('span', {}, ['Points: ', E('strong', {}, String(pts.length))])
 		])
 	]), false);
 }
 
-function renderChartsGrid(hist) {
-	return E('div', { class: 'onu-grid-2' }, [
-		renderLargeChartBox('Optical RX Power', 'dBm', 2, seriesOpt(hist, 'rx'), '#4da1c0', -32, -5),
-		renderLargeChartBox('SoC Die Temperature', '°C', 1, seriesOpt(hist, 'soc'), '#e0a800', 30, 95),
-		renderLargeChartBox('UNI Throughput (RX + TX)', 'kbps', 0, seriesRate(hist), '#8e5bd8', 0, null),
-		renderLargeChartBox('ONU CPU Utilization', '%', 1, seriesCpu(hist), '#00ac59', 0, 100)
-	]);
+function renderChartsGrid(hist, sfpHist) {
+	var cards = [
+		renderLargeChartBox('ONU Optical RX Power (sfp1)', 'dBm', 2, seriesOpt(hist, 'rx'), '#4da1c0', -32, -5, false),
+		renderLargeChartBox('ONU SoC Die Temperature', '°C', 1, seriesOpt(hist, 'soc'), '#e0a800', 30, 95, false),
+		renderLargeChartBox('ONU UNI Throughput (RX + TX)', 'kbps', 0, seriesRate(hist), '#8e5bd8', 0, null, true),
+		renderLargeChartBox('ONU CPU Utilization', '%', 1, seriesCpu(hist), '#00ac59', 0, 100, false)
+	];
+	Object.keys(sfpHist || {}).forEach(function(name) {
+		if (name === 'sfp1')
+			return;
+		var list = sfpHist[name] || [];
+		var tag = name.toUpperCase();
+		cards.push(renderLargeChartBox(tag + ' Optical RX Power', 'dBm', 2, seriesSfpIdx(list, 1), '#009688', -30, 0, false));
+		cards.push(renderLargeChartBox(tag + ' Optical TX Power', 'dBm', 2, seriesSfpIdx(list, 2), '#3b82f6', -15, 5, false));
+		cards.push(renderLargeChartBox(tag + ' Module Temperature', '°C', 1, seriesSfpIdx(list, 3), '#f97316', 20, 85, false));
+		cards.push(renderLargeChartBox(tag + ' Throughput (RX + TX)', 'kbps', 0, seriesSfpRate(list), '#a855f7', 0, null, true));
+	});
+	return E('div', { class: 'onu-grid-2' }, cards);
 }
 
 function renderAckRow(a) {
@@ -510,14 +652,34 @@ function makeBtn(label, cls, fn) {
 	return E('button', { class: 'btn ' + (cls || 'cbi-button-action'), click: fn }, label);
 }
 
+function pushSfpSamples(sfpHist, st) {
+	var cap = prop(st, 'history_cap', 300);
+	var nowS = Math.floor(prop(st, 'now_ms', Date.now()) / 1000);
+	(prop(st, 'sfp', []) || []).forEach(function(p) {
+		var d = prop(p, 'ddm', {}), s = prop(p, 'st', []);
+		if (!p.name)
+			return;
+		if (!sfpHist[p.name])
+			sfpHist[p.name] = [];
+		var arr = sfpHist[p.name];
+		if (arr.length === 0 || arr[arr.length - 1][0] !== nowS) {
+			arr.push([nowS, prop(d, 'rx', null), prop(d, 'tx', null), prop(d, 't', null), prop(d, 'b', null), at(s, 4, 0), at(s, 5, 0)]);
+			if (arr.length > cap)
+				arr.shift();
+		}
+	});
+}
+
 return view.extend({
 	hist: [],
+	sfpHist: {},
 	lastSeq: -1,
 	activeTab: 'overview',
+	refreshLabel: 'Refresh (LuCI)',
 
 	load: function() {
 		loadStylesheet();
-		return Promise.all([callStatus(), callHistory(300)]);
+		return Promise.all([callStatus(), callHistory(300), L.resolveDefault(uci.load('onu'), null)]);
 	},
 
 	execCmd: function(cmd, opts, toastEl) {
@@ -585,7 +747,7 @@ return view.extend({
 			ctrlRow('Clock Synchronization', 'Trigger immediate 4-timestamp RTT-compensated UDP clock sync.', [
 				makeBtn('Sync Time Now', 'cbi-button-apply', function() { self.execCmd('sync_time', {}, toastEl); })
 			]),
-			ctrlRow('Telemetry Stream', 'Temporarily pause or resume live 2-second UDP telemetry frames.', [
+			ctrlRow('Telemetry Stream', 'Temporarily pause or resume live UDP telemetry frames.', [
 				makeBtn('Pause', 'cbi-button-neutral', function() { self.execCmd('pause', {}, toastEl); }),
 				makeBtn('Resume', 'cbi-button-positive', function() { self.execCmd('resume', {}, toastEl); })
 			]),
@@ -636,6 +798,7 @@ return view.extend({
 		var self = this;
 		var defs = [
 			['overview', 'Overview & Diagnostics'],
+			['sfp', 'SFP Cages (sfp1 & sfp2)'],
 			['charts', 'Live Charts'],
 			['control', 'Remote Control & Console']
 		];
@@ -652,13 +815,7 @@ return view.extend({
 
 		var ul = E('ul', { class: 'cbi-tabmenu onu-tabs' }, defs.map(function(d) {
 			var li = E('li', { class: d[0] === self.activeTab ? 'cbi-tab' : 'cbi-tab-disabled' }, [
-				E('a', {
-					href: '#',
-					click: function(ev) {
-						ev.preventDefault();
-						selectTab(d[0]);
-					}
-				}, d[1])
+				E('a', { href: '#', click: function(ev) { ev.preventDefault(); selectTab(d[0]); } }, d[1])
 			]);
 			tabEls[d[0]] = li;
 			return li;
@@ -667,80 +824,88 @@ return view.extend({
 		return ul;
 	},
 
-	appendSample: function(st) {
+	appendSamples: function(st) {
 		var t = prop(st, 'telem', null);
 		var seq = prop(t, 'seq', null);
-		if (seq == null || seq === this.lastSeq)
-			return;
-		this.lastSeq = seq;
-		this.hist.push(t);
-		if (this.hist.length > prop(st, 'history_cap', 300))
-			this.hist.shift();
+		var cap = prop(st, 'history_cap', 300);
+		if (seq != null && seq !== this.lastSeq) {
+			this.lastSeq = seq;
+			this.hist.push(t);
+			if (this.hist.length > cap)
+				this.hist.shift();
+		}
+		pushSfpSamples(this.sfpHist, st);
 	},
 
 	updateLive: function(slots, st) {
 		var s = st || {};
 		var t = prop(s, 'telem', {});
 		var m = prop(s, 'meta', {});
-		this.appendSample(s);
+		var sfps = prop(s, 'sfp', []);
+		this.appendSamples(s);
 
-		dom.content(slots.hero, renderHero(s, slots.heroActions));
+		dom.content(slots.hero, renderHero(s, slots.heroActions, this.refreshLabel));
 		dom.content(slots.kpis, E('div', { class: 'onu-kpi-grid' }, [
 			renderOpticsKpi(s, this.hist),
 			renderThermalKpi(s, this.hist),
 			renderLinkKpi(s, this.hist),
 			renderSysKpi(s, this.hist)
 		]));
-		dom.content(slots.overview, E('div', { class: 'onu-grid-2' }, [
-			renderEponBox(t),
-			renderOpticsBox(t, m),
-			renderPortsBox(t),
-			renderSystemBox(s)
+		dom.content(slots.overview, E('div', { class: 'onu-root' }, [
+			renderHostSfpSummary(sfps),
+			E('div', { class: 'onu-grid-2' }, [
+				renderEponBox(t),
+				renderOpticsBox(t, m),
+				renderPortsBox(t),
+				renderSystemBox(s)
+			])
 		]));
-		dom.content(slots.charts, renderChartsGrid(this.hist));
+		dom.content(slots.sfp, renderSfpPane(sfps));
+		dom.content(slots.charts, renderChartsGrid(this.hist, this.sfpHist));
 		dom.content(slots.acks, renderAcksBox(prop(s, 'acks', [])));
+	},
+
+	registerPoll: function(onState) {
+		var customS = Number((uci.get && uci.get('onu', 'main', 'ui_refresh_s')) || 0);
+		var luciIv = (L.env && L.env.pollinterval) ? L.env.pollinterval : 5;
+		var fn = function() {
+			return callStatus().then(function(st) { onState(st || {}); });
+		};
+		if (customS >= 1 && customS <= 60) {
+			this.refreshLabel = 'Refresh ' + customS + 's (Custom)';
+			poll.add(fn, customS);
+		} else {
+			this.refreshLabel = 'Refresh ' + luciIv + 's (LuCI)';
+			poll.add(fn);
+		}
 	},
 
 	render: function(data) {
 		var self = this;
 		var curState = data[0] || {};
 		this.hist = (data[1] && Array.isArray(data[1].samples)) ? data[1].samples : [];
+		this.sfpHist = (data[1] && data[1].sfp && typeof data[1].sfp === 'object') ? data[1].sfp : {};
 		if (this.hist.length > 0)
 			this.lastSeq = this.hist[this.hist.length - 1].seq;
 
 		var toastEl = E('span', { class: 'onu-toast' }, '');
 		var heroActions = this.buildHeroActions(toastEl);
-		var heroSlot = E('div', {});
-		var kpiSlot = E('div', {});
-		var overviewPane = E('div', {});
-		var chartsPane = E('div', {});
+		var heroSlot = E('div', {}), kpiSlot = E('div', {});
+		var overviewPane = E('div', {}), sfpPane = E('div', {}), chartsPane = E('div', {});
 		var ackSlot = E('div', {});
 		var controlPane = E('div', { class: 'onu-root' }, [
 			this.buildControlBoxes(function() { return curState; }, toastEl),
 			ackSlot
 		]);
 
-		var slots = { hero: heroSlot, heroActions: heroActions, kpis: kpiSlot, overview: overviewPane, charts: chartsPane, acks: ackSlot };
-		var tabs = this.buildTabs({ overview: overviewPane, charts: chartsPane, control: controlPane });
+		var slots = { hero: heroSlot, heroActions: heroActions, kpis: kpiSlot, overview: overviewPane, sfp: sfpPane, charts: chartsPane, acks: ackSlot };
+		var tabs = this.buildTabs({ overview: overviewPane, sfp: sfpPane, charts: chartsPane, control: controlPane });
+		this.registerPoll(function(st) { curState = st; self.updateLive(slots, curState); });
 		this.updateLive(slots, curState);
-
-		poll.add(function() {
-			return callStatus().then(function(st) {
-				curState = st || {};
-				self.updateLive(slots, curState);
-			});
-		}, 2);
 
 		return E('div', { class: 'cbi-map' }, [
 			E('h2', {}, 'SFP ONU'),
-			E('div', { class: 'onu-root' }, [
-				heroSlot,
-				kpiSlot,
-				tabs,
-				overviewPane,
-				chartsPane,
-				controlPane
-			])
+			E('div', { class: 'onu-root' }, [heroSlot, kpiSlot, tabs, overviewPane, sfpPane, chartsPane, controlPane])
 		]);
 	},
 

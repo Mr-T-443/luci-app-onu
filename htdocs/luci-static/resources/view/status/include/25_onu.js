@@ -5,15 +5,25 @@
 var callStatus = rpc.declare({ object: 'luci.onu', method: 'status', expect: {} });
 
 function at(arr, idx, def) {
-	if (!Array.isArray(arr) || arr[idx] == null)
-		return def;
-	return arr[idx];
+	return (Array.isArray(arr) && arr[idx] != null) ? arr[idx] : def;
 }
 
 function prop(obj, key, def) {
-	if (!obj || obj[key] == null)
-		return def;
-	return obj[key];
+	return (obj && obj[key] != null) ? obj[key] : def;
+}
+
+function normBiasMa(v) {
+	if (v == null || isNaN(v))
+		return null;
+	var n = Number(v);
+	return (n > 500) ? (n / 1000) : n;
+}
+
+function fmtRate(kbps) {
+	if (kbps == null || isNaN(kbps))
+		return '—';
+	var n = Number(kbps);
+	return (n >= 1000) ? ((n / 1000).toFixed(2) + ' Mbps') : (Math.round(n) + ' kbps');
 }
 
 function row(label, value) {
@@ -42,9 +52,11 @@ function fmtOptics(o) {
 		return '—';
 	var rx = (o.rx != null) ? Number(o.rx).toFixed(2) + ' dBm' : 'No Signal';
 	var tx = (o.tx != null) ? Number(o.tx).toFixed(2) + ' dBm' : 'Off';
+	var b = normBiasMa(o.b);
+	var bStr = (b != null) ? b.toFixed(2) + ' mA' : '—';
 	var t = (o.t != null) ? Number(o.t).toFixed(1) + ' °C' : '—';
 	var soc = (o.soc != null) ? Number(o.soc).toFixed(1) + ' °C' : '—';
-	return 'RX ' + rx + ' / TX ' + tx + '  •  Module ' + t + ' / SoC ' + soc;
+	return 'RX ' + rx + ' / TX ' + tx + '  •  Bias ' + bStr + '  •  Mod ' + t + ' / SoC ' + soc;
 }
 
 function fmtEpon(e) {
@@ -60,19 +72,42 @@ function fmtStatusCell(st, m, t) {
 	var sl = prop(prop(t, 'sys', {}), 'sl', [-1, -1, -1]);
 	var clk = prop(t, 'clk', []);
 	var d = prop(m, 'ddm', {});
+	var rSlot = at(sl, 0, -1), cSlot = at(sl, 1, -1);
+	var slotLabel = (rSlot < 0) ? 'SLOT ?' : ('SLOT ' + rSlot + (rSlot === cSlot ? ' COMMITTED' : ' TRIAL'));
 	var model = prop(d, 'vendor', '') ? (d.vendor + ' ' + prop(d, 'part', '')) : prop(st, 'onu_ip', '—');
 	return E('span', {}, [
 		badge(st.online ? 'ONLINE' : 'OFFLINE', st.online ? 'success' : 'warning'),
 		' ',
-		badge('SLOT ' + at(sl, 0, '?') + (at(sl, 0, -1) === at(sl, 1, -2) ? ' COMMITTED' : ' TRIAL'), 'notice'),
+		badge(slotLabel, 'notice'),
 		' ',
 		badge(at(clk, 0, 0) ? ('CLK S' + at(clk, 2, 0)) : 'CLK UNSYNCED', at(clk, 0, 0) ? 'important' : 'warning'),
 		'  ' + model + ' (' + prop(st, 'onu_ip', '—') + ')'
 	]);
 }
 
+function fmtSfpDdm(d, st) {
+	if (!prop(d, 'ok', 0))
+		return '';
+	var rx = (d.rx != null) ? Number(d.rx).toFixed(2) + ' dBm' : '—';
+	var tx = (d.tx != null) ? Number(d.tx).toFixed(2) + ' dBm' : '—';
+	var b = (d.b != null) ? Number(d.b).toFixed(2) + ' mA' : '—';
+	var t = (d.t != null) ? Number(d.t).toFixed(1) + ' °C' : '—';
+	return '  RX ' + rx + ' / TX ' + tx + '  •  ' + b + '  •  ' + t + '  •  ' + fmtRate(at(st, 4, 0)) + ' / ' + fmtRate(at(st, 5, 0));
+}
+
+function fmtSfpRow(p) {
+	var id = prop(p, 'id', {}), d = prop(p, 'ddm', {}), st = prop(p, 'st', []);
+	var up = prop(p, 'state', '') === 'up' && !!prop(p, 'carrier', 0);
+	var mod = prop(id, 'vendor', '') ? (id.vendor + ' ' + prop(id, 'part', '')).trim() : 'Transceiver';
+	var spd = prop(p, 'speed', 0) > 0 ? (p.speed + 'M ' + prop(p, 'duplex', '').toUpperCase()) : prop(p, 'state', 'down').toUpperCase();
+	return row(prop(p, 'name', 'sfp').toUpperCase() + ' (' + mod + ')', E('span', {}, [
+		badge(spd.trim(), up ? 'success' : 'warning'),
+		fmtSfpDdm(d, st)
+	]));
+}
+
 return baseclass.extend({
-	title: _('SFP ONU'),
+	title: _('SFP ONU & Transceivers'),
 
 	load: function() {
 		return L.resolveDefault(callStatus(), null);
@@ -85,16 +120,21 @@ return baseclass.extend({
 		var t = prop(st, 'telem', {}), m = prop(st, 'meta', {});
 		var uni = prop(prop(t, 'sw', {}), 'uni', []);
 		var mem = prop(prop(t, 'sys', {}), 'mem', []);
-		var rateStr = (uni.length > 6) ? ('RX ' + at(uni, 5, 0) + ' kbps  /  TX ' + at(uni, 6, 0) + ' kbps') : '—';
+		var rateStr = (uni.length > 6) ? ('RX ' + fmtRate(at(uni, 5, 0)) + '  /  TX ' + fmtRate(at(uni, 6, 0))) : '—';
 		var memUsed = Math.max(0, at(mem, 0, 0) - at(mem, 1, 0));
 
-		return E('table', { class: 'table' }, [
-			row('Status', fmtStatusCell(st, m, t)),
+		var rows = [
+			row('ONU Status (sfp1)', fmtStatusCell(st, m, t)),
 			row('EPON / OAM', fmtEpon(prop(t, 'epon', null))),
-			row('Optics & Thermal', fmtOptics(prop(t, 'opt', null))),
-			row('UNI Throughput', rateStr),
+			row('ONU Optics & Thermal', fmtOptics(prop(t, 'opt', null))),
+			row('ONU UNI Throughput', rateStr),
 			row('ONU Memory Used', progressbar(memUsed, at(mem, 0, 0))),
-			row('Firmware', prop(m, 'fw', '—'))
-		]);
+			row('ONU Firmware', prop(m, 'fw', '—'))
+		];
+		(prop(st, 'sfp', []) || []).forEach(function(p) {
+			if (p && p.name && p.name !== 'sfp1')
+				rows.push(fmtSfpRow(p));
+		});
+		return E('table', { class: 'table' }, rows);
 	}
 });

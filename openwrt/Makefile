@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-onu
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -39,6 +39,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/ring.c \
 		$(PKG_BUILD_DIR)/proto.c \
 		$(PKG_BUILD_DIR)/ipc.c \
+		$(PKG_BUILD_DIR)/sfp.c \
 		$(TARGET_LDFLAGS) -flto=auto -Wl,--gc-sections \
 		-o $(PKG_BUILD_DIR)/onud
 endef
