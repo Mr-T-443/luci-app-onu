@@ -670,88 +670,446 @@ function pushSfpSamples(sfpHist, st) {
 	});
 }
 
-function uwToDbm(uw) {
+function uwToDbmNum(uw) {
 	if (uw == null || isNaN(uw) || Number(uw) <= 0)
+		return null;
+	return 10 * Math.log(Number(uw) / 1000) / Math.LN10;
+}
+
+function uwToDbm(uw) {
+	var d = uwToDbmNum(uw);
+	return (d != null) ? (d.toFixed(2) + ' dBm') : '—';
+}
+
+function monoVal(txt) {
+	return E('span', { class: 'onu-mono' }, txt || '—');
+}
+
+function rxFirstInt(txt, re) {
+	var m = String(txt || '').match(re);
+	return m ? Number(m[1]) : null;
+}
+
+function rxFirstStr(txt, re) {
+	var m = String(txt || '').match(re);
+	return m ? m[1] : '';
+}
+
+function parseNativeEpon(eponTxt) {
+	var t = String(eponTxt || '');
+	return {
+		signal: rxFirstInt(t, /\bsignal_detect\s+([0-9]+)/),
+		rxSync: rxFirstInt(t, /\brx_sync\s+([0-9]+)/),
+		rxState: rxFirstStr(t, /\brx_state\s+(0x[0-9a-fA-F]+)/),
+		oamUp: rxFirstInt(t, /\boam_up\s+([0-9]+)/),
+		loopback: rxFirstInt(t, /\bloopback\s+([0-9]+)/),
+		cdrResets: rxFirstInt(t, /\bcdr_resets\s+([0-9]+)/),
+		llidValid: rxFirstInt(t, /\bvalid\s+([0-9]+)/),
+		llidId: rxFirstStr(t, /\bllid\s+(0x[0-9a-fA-F]+)/),
+		flows: rxFirstInt(t, /\bflows\s+([0-9]+)/),
+		disc: rxFirstInt(t, /\bdisc=([0-9]+)/),
+		fecCorr: rxFirstInt(t, /\bfec_corr=([0-9]+)/),
+		fecUncorr: rxFirstInt(t, /\bfec_uncorr=([0-9]+)/),
+		crc8: rxFirstInt(t, /\bcrc8=([0-9]+)/),
+		regAck: rxFirstInt(t, /\breg_ack=([0-9]+)/),
+		rpt0: rxFirstInt(t, /\brpt0=([0-9]+)/),
+		gate0: rxFirstInt(t, /\bgate0=([0-9]+)/),
+		regReq: rxFirstInt(t, /\breg_req=([0-9]+)/),
+		oamRx: rxFirstInt(t, /\boam_rx=([0-9]+)/),
+		oamRxDrop: rxFirstInt(t, /\boam_rx_drop=([0-9]+)/),
+		oamTx: rxFirstInt(t, /\boam_tx=([0-9]+)/),
+		oamTxDrop: rxFirstInt(t, /\boam_tx_drop=([0-9]+)/),
+		regDone: rxFirstInt(t, /\breg_done=([0-9]+)/),
+		dereg: rxFirstInt(t, /\bdereg=([0-9]+)/),
+		refused: rxFirstInt(t, /\brefused=([0-9]+)/),
+		auth: rxFirstInt(t, /\bauth=([0-9]+)/),
+		sdsCfg: rxFirstStr(t, /\bsds_cfg\s+(0x[0-9a-fA-F]+)/),
+		sidValid: rxFirstStr(t, /\bpbo_sidvalid0\s+(0x[0-9a-fA-F]+)/),
+		tcontEn: rxFirstStr(t, /\btcont_en=(0x[0-9a-fA-F]+)/),
+		schCtl: rxFirstStr(t, /\bsch_ctl=(0x[0-9a-fA-F]+)/),
+		usStat: rxFirstStr(t, /\bus_stat=(0x[0-9a-fA-F]+)/),
+		dsStat: rxFirstStr(t, /\bds_stat=(0x[0-9a-fA-F]+)/)
+	};
+}
+
+function parseNativeRegs(statusTxt) {
+	var t = String(statusTxt || '');
+	return {
+		socState: rxFirstStr(t, /sysctl_soc_state:\s*(0x[0-9a-fA-F]+)/),
+		blockEn: rxFirstStr(t, /sysctl_block_en:\s*(0x[0-9a-fA-F]+)/),
+		ponCtrl: rxFirstStr(t, /serdes_pon_ctrl:\s*(0x[0-9a-fA-F]+)/),
+		ana00: rxFirstStr(t, /wsds_ana_00:\s*(0x[0-9a-fA-F]+)/),
+		dig00: rxFirstStr(t, /wsds_dig_00:\s*(0x[0-9a-fA-F]+)/),
+		dig02: rxFirstStr(t, /wsds_dig_02:\s*(0x[0-9a-fA-F]+)/),
+		dig18: rxFirstStr(t, /wsds_dig_18:\s*(0x[0-9a-fA-F]+)/),
+		ext29: rxFirstStr(t, /sds_ext_reg29:\s*(0x[0-9a-fA-F]+)/),
+		eponCtrl: rxFirstStr(t, /epon_ctrl_0x00:\s*(0x[0-9a-fA-F]+)/),
+		pboUs: rxFirstStr(t, /pbo_us_stat:\s*(0x[0-9a-fA-F]+)/),
+		pboDs: rxFirstStr(t, /pbo_ds_stat:\s*(0x[0-9a-fA-F]+)/)
+	};
+}
+
+function nativeFxsPresent(s) {
+	return !!(s && s.native && s.native.fxs && s.native.fxs.present);
+}
+
+function cleanFxsToken(v) {
+	var s = String(v || '').trim();
+	if (!s)
 		return '—';
-	return (10 * Math.log(Number(uw) / 1000) / Math.LN10).toFixed(2) + ' dBm';
+	return s.split(/[\r\n]/)[0].trim();
 }
 
-function nativeKvRow(k, v) {
-	return E('div', { class: 'onu-kv' }, [
-		E('span', { class: 'onu-kv-k' }, k),
-		E('span', { class: 'onu-kv-v' }, String(v))
-	]);
+function nativeFxsShortState(fxs) {
+	var lf = cleanFxsToken(fxs.linefeed);
+	var st = cleanFxsToken(fxs.state);
+	var hk = cleanFxsToken(fxs.hook);
+	if (hk === 'off-hook')
+		return { text: 'FXS OFF-HOOK', tone: 'info' };
+	if (lf && lf !== '—')
+		return { text: 'FXS ' + lf.replace(/\s*\([^)]*\)$/, ''), tone: 'ok' };
+	return { text: 'FXS ' + (st !== '—' ? st.replace(/\s*\([^)]*\)$/, '') : 'READY'), tone: 'mut' };
 }
 
-function renderNativeBox(title, rows) {
-	return E('div', { class: 'onu-card' }, [E('h3', {}, title)].concat(rows));
-}
-
-function renderNativePre(title, txt) {
-	return E('div', { class: 'onu-card' }, [
-		E('h3', {}, title),
-		E('pre', { style: 'overflow:auto;max-height:180px;font-size:12px;' }, txt || '—')
-	]);
-}
-
-function renderNativeFxs(fxs) {
-	return renderNativeBox('FXS Port (Read-Only)', [
-		nativeKvRow('State', fxs.state || '—'),
-		nativeKvRow('Linefeed', fxs.linefeed || '—'),
-		nativeKvRow('Hook', fxs.hook || '—'),
-		nativeKvRow('FW Version', fxs.fw_ver || '—')
-	]);
-}
-
-function renderNativePonBox(n, refreshLabel) {
-	var p0 = prop(n, 'pon0', {}), wan = prop(n, 'wan', null);
+function nativeHeroTags(n, ep) {
+	var mode = (prop(n, 'mode', '') || 'EPON').toUpperCase();
 	var laserOn = prop(n, 'laser', '0') === '1';
-	var p0State = (prop(p0, 'operstate', '') || 'down');
-	var p0Pkts = prop(p0, 'rx_packets', 0) + ' rx / ' + prop(p0, 'tx_packets', 0) + ' tx';
-	var wanStr = wan ? ((wan.up ? 'UP' : 'DOWN') + ' ' + (wan.proto || '')) : '—';
-	return renderNativeBox('PON & WAN Status', [
-		nativeKvRow('Backend', 'native (rtl9603d-pon, read-only)'),
-		nativeKvRow('Mode', prop(n, 'mode', '—') || '—'),
-		nativeKvRow('oamd', prop(n, 'oamd_running', false) ? 'running' : 'stopped'),
-		nativeKvRow('Laser (read-only)', laserOn ? 'ON (1)' : 'OFF (0)'),
-		nativeKvRow('pon0', p0State + ' (' + p0Pkts + ')'),
-		nativeKvRow('Bytes', fmtBytes(prop(p0, 'rx_bytes', 0)) + ' / ' + fmtBytes(prop(p0, 'tx_bytes', 0))),
-		nativeKvRow('WAN', wanStr),
-		nativeKvRow('Refresh', refreshLabel || 'LuCI')
-	]);
+	var oamdUp = !!prop(n, 'oamd_running', false);
+	var tags = [
+		pill(mode, 'info'),
+		flagPill(laserOn, 'LASER ON', 'LASER OFF', 'ok', 'warn'),
+		flagPill(oamdUp, 'OAMD UP', 'OAMD STOPPED', 'ok', 'warn'),
+		flagPill(!!ep.rxSync, 'RX SYNC', 'NO SYNC', 'ok', 'mut')
+	];
+	if (ep.auth != null)
+		tags.push(flagPill(!!ep.auth, 'AUTH', 'UNAUTH', 'ok', 'mut'));
+	if (n.fxs && n.fxs.present) {
+		var fs = nativeFxsShortState(n.fxs);
+		tags.push(pill(fs.text, fs.tone));
+	}
+	return E('div', { class: 'onu-hero-tags' }, tags);
 }
 
-function renderNativeDdmBox(d) {
-	if (!d)
-		return renderNativeBox('Optical DDM (gn25l95)', [nativeKvRow('Status', 'gn25l95 hwmon not found')]);
-	var b = d.bias_ma != null ? Number(d.bias_ma).toFixed(1) + ' mA' : '—';
-	var v = d.vcc_mv != null ? (Number(d.vcc_mv) / 1000).toFixed(2) + ' V' : '—';
-	var t = d.temp_mc != null ? (Number(d.temp_mc) / 1000).toFixed(1) + ' °C' : '—';
-	return renderNativeBox('Optical DDM (gn25l95)', [
-		nativeKvRow('RX Power', uwToDbm(d.rx_uw)),
-		nativeKvRow('TX Power', uwToDbm(d.tx_uw)),
-		nativeKvRow('TX Bias', b),
-		nativeKvRow('Voltage', v),
-		nativeKvRow('Temp', t)
-	]);
-}
+function renderNativeHero(s, refreshLabel) {
+	var n = prop(s, 'native', {});
+	var ep = parseNativeEpon(prop(prop(n, 'debugfs', {}), 'epon_status', ''));
+	var sys = prop(n, 'sys', null);
+	var on = !!prop(s, 'online', false);
+	var up = sys ? fmtUptime(sys.uptime) : '—';
+	var sub = 'RTL9603CVD Built-in EPON • gn25l95 DDM • Native OpenWrt  •  Up ' + up +
+		'  •  ' + (refreshLabel || 'Refresh (LuCI)');
 
-function renderNativeDashboard(s, refreshLabel) {
-	var n = prop(s, 'native', {}), dbg = prop(n, 'debugfs', {});
-	var cards = [renderNativePonBox(n, refreshLabel), renderNativeDdmBox(prop(n, 'ddm', null))];
-	if (n.fxs && n.fxs.present)
-		cards.push(renderNativeFxs(n.fxs));
-	return E('div', { class: 'onu-root' }, [
-		E('div', { class: 'onu-grid-2' }, cards),
-		E('div', { class: 'onu-grid-2' }, [
-			renderNativePre('PON Status', dbg.status),
-			renderNativePre('EPON / SerDes', dbg.epon_status || dbg.serdes)
+	return E('div', { class: 'onu-box' }, [
+		E('div', { class: 'onu-hero' }, [
+			E('div', { class: 'onu-hero-id' }, [
+				E('span', { class: 'onu-dot' + (on ? ' online' : '') }),
+				E('div', {}, [
+					E('div', { class: 'onu-hero-title' }, 'DG-GR6011 PON ONU'),
+					E('div', { class: 'onu-hero-meta' }, sub)
+				])
+			]),
+			nativeHeroTags(n, ep)
 		])
+	]);
+}
+
+function seriesNative(hist, key) {
+	return (hist || []).map(function(pt) { return prop(pt, key, null); });
+}
+
+function orDash(v) {
+	return (v != null && v !== '') ? String(v) : '—';
+}
+
+function fmtOptBadge(d, rxDbm) {
+	if (!d)
+		return { text: 'DDM N/A', tone: 'warn' };
+	return (rxDbm == null) ? { text: 'RX LOS', tone: 'warn' } : { text: 'OK', tone: 'ok' };
+}
+
+function renderNativeOpticsKpi(n, nHist) {
+	var d = prop(n, 'ddm', null);
+	var rxDbm = d ? uwToDbmNum(d.rx_uw) : null;
+	var bdg = fmtOptBadge(d, rxDbm);
+	var rxStr = (rxDbm != null) ? (rxDbm.toFixed(2) + ' dBm') : 'No Signal';
+
+	return widgetBox('Optical Power (gn25l95)', pill(bdg.text, bdg.tone), E('div', { class: 'onu-kpi-body' }, [
+		kpiPair('RX Power', rxStr, 'TX Power', uwToDbm(prop(d, 'tx_uw', null))),
+		E('div', { class: 'onu-kpi-foot' }, [
+			E('span', {}, 'Bias: ' + fmtNum(prop(d, 'bias_ma', null), 1, 'mA')),
+			E('span', {}, 'Vcc: ' + fmtNum(prop(d, 'vcc_mv', null) != null ? d.vcc_mv / 1000 : null, 2, 'V'))
+		]),
+		sparkWidget(seriesNative(nHist, 'rx_dbm'), '#4da1c0', -32, -5)
+	]), true);
+}
+
+function tempBadge(temp) {
+	if (temp == null)
+		return { lbl: 'N/A', tone: 'mut', bar: '' };
+	if (temp >= 85)
+		return { lbl: 'Crit', tone: 'err', bar: 'err' };
+	if (temp >= 70)
+		return { lbl: 'Warm', tone: 'warn', bar: 'warn' };
+	return { lbl: 'Normal', tone: 'ok', bar: 'ok' };
+}
+
+function renderNativeThermalKpi(n, nHist) {
+	var mc = prop(prop(n, 'ddm', null), 'temp_mc', null);
+	var temp = (mc != null) ? (Number(mc) / 1000) : null;
+	var tb = tempBadge(temp);
+	var pct = (temp != null) ? (temp / 85) * 100 : 0;
+
+	return widgetBox('Thermal & Limits', pill(tb.lbl, tb.tone), E('div', { class: 'onu-kpi-body' }, [
+		kpiPair('DDM Temp', fmtNum(temp, 1, '°C'), 'Warn / Crit', '70 / 85 °C'),
+		meterBar('Thermal Budget (gn25l95)', fmtNum(temp, 1, '°C') + ' / 85 °C', pct, tb.bar),
+		sparkWidget(seriesNative(nHist, 'temp_c'), '#e0a800', 20, 85)
+	]), true);
+}
+
+function renderNativePonKpi(n, nHist) {
+	var p0 = prop(n, 'pon0', {});
+	var up = prop(p0, 'operstate', '') === 'up';
+	var last = (nHist && nHist.length) ? nHist[nHist.length - 1] : null;
+	var rxR = last ? last.rx_kbps : null;
+	var txR = last ? last.tx_kbps : null;
+
+	return widgetBox('PON Throughput (pon0)', pill(up ? 'UP' : 'DOWN', up ? 'ok' : 'warn'), E('div', { class: 'onu-kpi-body' }, [
+		kpiPair('RX Rate', fmtRate(rxR), 'TX Rate', fmtRate(txR)),
+		E('div', { class: 'onu-kpi-foot' }, [
+			E('span', {}, 'Total RX: ' + fmtBytes(prop(p0, 'rx_bytes', 0))),
+			E('span', {}, 'Total TX: ' + fmtBytes(prop(p0, 'tx_bytes', 0)))
+		]),
+		sparkWidget(seriesNative(nHist, 'tot_kbps'), '#8e5bd8', 0, null)
+	]), true);
+}
+
+function fmtLoadAvg(ld) {
+	if (!Array.isArray(ld) || ld.length < 3)
+		return '—';
+	return (Number(ld[0]) / 65536).toFixed(2) + ' / ' + (Number(ld[1]) / 65536).toFixed(2);
+}
+
+function nativeMemStats(sys) {
+	var tot = Number(prop(sys, 'mem_total', 0));
+	var avail = Number(prop(sys, 'mem_available', prop(sys, 'mem_free', 0)));
+	var used = Math.max(0, tot - avail);
+	var pct = tot > 0 ? (used / tot) * 100 : 0;
+	var mib = function(b) { return tot > 0 ? fmtNum(b / 1048576, 1, 'MiB') : '—'; };
+	return { avail: mib(avail), used: mib(used), tot: mib(tot), pct: pct };
+}
+
+function renderNativeSysKpi(n, nHist) {
+	var sys = prop(n, 'sys', null);
+	var oamdUp = !!prop(n, 'oamd_running', false);
+	var ms = nativeMemStats(sys);
+
+	return widgetBox('System & RAM', flagPill(oamdUp, 'oamd UP', 'oamd STOPPED', 'ok', 'warn'), E('div', { class: 'onu-kpi-body' }, [
+		kpiPair('RAM Avail', ms.avail, 'Load (1/5m)', fmtLoadAvg(prop(sys, 'load', null))),
+		meterBar('Memory Used', ms.used + ' / ' + ms.tot, ms.pct, ms.pct > 80 ? 'warn' : 'ok'),
+		sparkWidget(seriesNative(nHist, 'ram_pct'), '#00ac59', 0, 100)
+	]), true);
+}
+
+function nativeEponStatePills(ep) {
+	return E('div', { class: 'onu-pill-row' }, [
+		flagPill(!!ep.signal, 'Signal OK', 'No Signal', 'ok', 'warn'),
+		flagPill(!!ep.rxSync, 'RX Sync', 'No Sync', 'ok', 'mut'),
+		flagPill(!!ep.oamUp, 'OAM UP', 'OAM Down', 'ok', 'mut')
+	]);
+}
+
+function fmtEponLlid(ep) {
+	if (!ep.llidValid)
+		return 'Unregistered';
+	return monoVal(orDash(ep.llidId) + ' (valid, flows=' + (ep.flows || 0) + ')');
+}
+
+function renderNativeEponPanel(n) {
+	var ep = parseNativeEpon(prop(prop(n, 'debugfs', {}), 'epon_status', ''));
+	var oamdUp = !!prop(n, 'oamd_running', false);
+	var fecTxt = 'Corr ' + orDash(ep.fecCorr) + ' / Uncorr ' + orDash(ep.fecUncorr) +
+		' • CRC8 ' + orDash(ep.crc8) + ' • Disc ' + orDash(ep.disc);
+	var mpcpTxt = 'Gate ' + orDash(ep.gate0) + ' / Rpt ' + orDash(ep.rpt0) +
+		' • RegReq ' + orDash(ep.regReq) + ' / Ack ' + orDash(ep.regAck);
+	var oamTxt = 'RX ' + orDash(ep.oamRx) + ' / TX ' + orDash(ep.oamTx) +
+		' • Drop ' + (ep.oamRxDrop || 0) + '/' + (ep.oamTxDrop || 0) + ' • Dereg ' + orDash(ep.dereg);
+	var pboTxt = 'US ' + orDash(ep.usStat) + ' / DS ' + orDash(ep.dsStat) +
+		' • T-CONT ' + orDash(ep.tcontEn) + ' • SID ' + orDash(ep.sidValid);
+
+	return widgetBox('EPON & OAM Control Plane', flagPill(oamdUp, 'oamd UP', 'oamd STOPPED', 'ok', 'warn'), kvRows([
+		['Physical State', nativeEponStatePills(ep)],
+		['LLID & Flows', fmtEponLlid(ep)],
+		['FEC & Discards', fecTxt],
+		['MPCP Frames', mpcpTxt],
+		['OAM Counters', oamTxt],
+		['PBO US / DS', monoVal(pboTxt)],
+		['SerDes Config', monoVal(orDash(ep.sdsCfg) + ' • rx_state ' + orDash(ep.rxState))]
+	]), true);
+}
+
+function renderNativeDdmPanel(n) {
+	var d = prop(n, 'ddm', null);
+	var laserOn = prop(n, 'laser', '0') === '1';
+	if (!d)
+		return widgetBox('Optical DDM (gn25l95)', pill('Unavailable', 'warn'),
+			kvRows([['Status', 'gn25l95 hwmon sensor not found']]), true);
+	var rxDbm = uwToDbmNum(d.rx_uw);
+	var flags = E('div', { class: 'onu-pill-row' }, [
+		flagPill(laserOn, 'LASER ON', 'LASER OFF', 'ok', 'warn'),
+		flagPill(rxDbm != null, 'RX OK', 'NO SIGNAL', 'ok', 'warn')
+	]);
+	var rxStr = uwToDbm(d.rx_uw) + (d.rx_uw != null ? ('  (' + d.rx_uw + ' µW)') : '');
+	var txStr = uwToDbm(d.tx_uw) + (d.tx_uw != null ? ('  (' + d.tx_uw + ' µW)') : '');
+	var biasStr = d.bias_ma != null ? (Number(d.bias_ma).toFixed(1) + ' mA') : '—';
+	var vStr = d.vcc_mv != null ? ((Number(d.vcc_mv) / 1000).toFixed(3) + ' V') : '—';
+	var tStr = d.temp_mc != null ? ((Number(d.temp_mc) / 1000).toFixed(2) + ' °C') : '—';
+
+	return widgetBox('Optical DDM (gn25l95)', flagPill(rxDbm != null, 'DDM OK', 'RX LOS', 'ok', 'warn'), kvRows([
+		['Sensor / HWMon', monoVal((d.name || 'gn25l95') + (d.hwmon ? (' (' + d.hwmon + ')') : ''))],
+		['RX Power', rxStr],
+		['TX Power', txStr],
+		['Laser Bias', biasStr],
+		['Supply Voltage', vStr],
+		['Temperature', tStr],
+		['Optical Flags', flags]
+	]), true);
+}
+
+function renderNativeWanPanel(n) {
+	var p0 = prop(n, 'pon0', {}), wan = prop(n, 'wan', null);
+	var p0Up = prop(p0, 'operstate', '') === 'up';
+	var wanUp = !!(wan && wan.up);
+	var pkts = prop(p0, 'rx_packets', 0) + ' RX / ' + prop(p0, 'tx_packets', 0) + ' TX';
+	var bytes = fmtBytes(prop(p0, 'rx_bytes', 0)) + ' RX / ' + fmtBytes(prop(p0, 'tx_bytes', 0)) + ' TX';
+	var errDrop = 'Err ' + prop(p0, 'rx_errors', 0) + '/' + prop(p0, 'tx_errors', 0) +
+		' • Drop ' + prop(p0, 'rx_dropped', 0) + '/' + prop(p0, 'tx_dropped', 0);
+
+	return widgetBox('pon0 & WAN Interface', pill(wanUp ? 'WAN UP' : 'WAN DOWN', wanUp ? 'ok' : 'warn'), kvRows([
+		['pon0 Operstate', flagPill(p0Up, 'UP', 'DOWN', 'ok', 'warn')],
+		['pon0 Packets', pkts],
+		['pon0 Bytes', bytes],
+		['pon0 Errors / Drops', errDrop],
+		['WAN Status', flagPill(wanUp, 'UP', 'DOWN', 'ok', 'mut')],
+		['WAN Proto / Device', wan ? monoVal((wan.proto || '—') + ' • ' + (wan.l3_device || '—')) : '—'],
+		['WAN IPv4 Address', wan && wan.ipv4_addr ? monoVal(wan.ipv4_addr) : '—'],
+		['WAN Uptime', wan ? fmtUptime(wan.uptime) : '—']
+	]), true);
+}
+
+function renderNativeFxsPanel(fxs) {
+	var st = cleanFxsToken(fxs.state);
+	var lf = cleanFxsToken(fxs.linefeed);
+	var hk = cleanFxsToken(fxs.hook);
+	var flt = cleanFxsToken(fxs.fault);
+	var fw = cleanFxsToken(fxs.fw_ver);
+	var okFault = (flt === '—' || flt.indexOf('NONE') === 0);
+	var cntTxt = 'OVR ' + (fxs.rx_overruns != null ? fxs.rx_overruns : 0) +
+		' / UDR ' + (fxs.tx_underruns != null ? fxs.tx_underruns : 0) +
+		' / DMA ' + (fxs.dma_errors != null ? fxs.dma_errors : 0);
+	var badge = nativeFxsShortState(fxs);
+
+	return widgetBox('FXS Port (PEF32001)', pill(badge.text, badge.tone), kvRows([
+		['State', st],
+		['Linefeed', lf],
+		['Hook Status', flagPill(hk === 'off-hook', 'off-hook', hk, 'info', 'mut')],
+		['Fault', pill(flt, okFault ? 'ok' : 'err')],
+		['Firmware Version', monoVal(fw + (fxs.fw_loaded != null ? ('  (loaded=' + fxs.fw_loaded + ')') : ''))],
+		['PCM Counters', cntTxt]
+	]), true);
+}
+
+function renderNativeOverviewPane(n) {
+	var panels = [
+		renderNativeEponPanel(n),
+		renderNativeDdmPanel(n),
+		renderNativeWanPanel(n)
+	];
+	if (n.fxs && n.fxs.present)
+		panels.push(renderNativeFxsPanel(n.fxs));
+	return E('div', { class: 'onu-grid-2' }, panels);
+}
+
+function renderNativeDetails(sections) {
+	return E('details', { class: 'onu-details' }, [
+		E('summary', {}, 'Raw Debugfs Diagnostics'),
+		E('div', { class: 'onu-details-body' }, sections.map(function(sec) {
+			return E('div', {}, [
+				E('div', { class: 'onu-details-label' }, sec[0]),
+				E('pre', { class: 'onu-ack-log' }, sec[1] || '—')
+			]);
+		}))
+	]);
+}
+
+function buildSerdesRegBox(n, r, ep) {
+	var mode = (prop(n, 'mode', '') || 'EPON').toUpperCase();
+	return widgetBox('SerDes & PON Registers (Read-Only)', pill(mode, 'info'), kvRows([
+		['sysctl_soc_state', monoVal(r.socState)],
+		['sysctl_block_en', monoVal(r.blockEn)],
+		['serdes_pon_ctrl', monoVal(r.ponCtrl || ep.sdsCfg)],
+		['wsds_ana_00', monoVal(r.ana00)],
+		['wsds_dig_00 / 02', monoVal(orDash(r.dig00) + ' / ' + orDash(r.dig02))],
+		['wsds_dig_18', monoVal(r.dig18)],
+		['sds_ext_reg29', monoVal(r.ext29)]
+	]), true);
+}
+
+function buildMacPboBox(r, ep) {
+	return widgetBox('EPON MAC & PBO Registers', flagPill(!!ep.oamUp, 'OAM UP', 'IDLE', 'ok', 'mut'), kvRows([
+		['epon_ctrl_0x00', monoVal(r.eponCtrl)],
+		['pbo_us_stat', monoVal(r.pboUs || ep.usStat)],
+		['pbo_ds_stat', monoVal(r.pboDs || ep.dsStat)],
+		['pbo_sidvalid0', monoVal(ep.sidValid)],
+		['sch_ctl / tcont_en', monoVal(orDash(ep.schCtl) + ' / ' + orDash(ep.tcontEn))],
+		['CDR Resets / Loopback', orDash(ep.cdrResets) + ' / ' + orDash(ep.loopback)]
+	]), true);
+}
+
+function renderNativeSerdesPane(n) {
+	var dbg = prop(n, 'debugfs', {});
+	var r = parseNativeRegs(dbg.status || '');
+	var ep = parseNativeEpon(dbg.epon_status || '');
+	return E('div', { class: 'onu-root' }, [
+		E('div', { class: 'onu-grid-2' }, [buildSerdesRegBox(n, r, ep), buildMacPboBox(r, ep)]),
+		renderNativeDetails([
+			['debugfs/epon_status', dbg.epon_status],
+			['debugfs/status', dbg.status],
+			['debugfs/serdes', dbg.serdes]
+		])
+	]);
+}
+
+function renderNativeFxsPane(fxs) {
+	var hwBox = widgetBox('PEF32001 Hardware & Counters (Read-Only)', pill('SAFE READ-ONLY', 'ok'), kvRows([
+		['Product ID', monoVal(cleanFxsToken(fxs.prod_id))],
+		['Hardware Revision', monoVal(cleanFxsToken(fxs.hw_rev))],
+		['IO_MODE_EN', monoVal(cleanFxsToken(fxs.io_mode_en))],
+		['SDS_CFG', monoVal(cleanFxsToken(fxs.sds_cfg))],
+		['RX Overruns', String(fxs.rx_overruns != null ? fxs.rx_overruns : 0)],
+		['TX Underruns', String(fxs.tx_underruns != null ? fxs.tx_underruns : 0)],
+		['DMA Errors', String(fxs.dma_errors != null ? fxs.dma_errors : 0)]
+	]), true);
+
+	return E('div', { class: 'onu-root' }, [
+		E('div', { class: 'onu-grid-2' }, [renderNativeFxsPanel(fxs), hwBox]),
+		renderNativeDetails([['rtkfxs_selftest --status', fxs.raw]])
+	]);
+}
+
+function renderNativeChartsPane(nHist) {
+	return E('div', { class: 'onu-grid-2' }, [
+		renderLargeChartBox('Optical RX Power (gn25l95)', 'dBm', 2, seriesNative(nHist, 'rx_dbm'), '#4da1c0', -32, -5, false),
+		renderLargeChartBox('Optical TX Power (gn25l95)', 'dBm', 2, seriesNative(nHist, 'tx_dbm'), '#3b82f6', -10, 6, false),
+		renderLargeChartBox('DDM Temperature (gn25l95)', '°C', 1, seriesNative(nHist, 'temp_c'), '#e0a800', 20, 85, false),
+		renderLargeChartBox('PON Throughput (pon0 RX + TX)', 'kbps', 0, seriesNative(nHist, 'tot_kbps'), '#8e5bd8', 0, null, true),
+		renderLargeChartBox('System RAM Used', '%', 1, seriesNative(nHist, 'ram_pct'), '#00ac59', 0, 100, false),
+		renderLargeChartBox('Laser Bias Current (gn25l95)', 'mA', 1, seriesNative(nHist, 'bias_ma'), '#f97316', 0, 50, false)
 	]);
 }
 
 return view.extend({
 	hist: [],
+	nativeHist: [],
 	sfpHist: {},
 	lastSeq: -1,
 	activeTab: 'overview',
@@ -874,22 +1232,39 @@ return view.extend({
 		return E('div', { class: 'onu-grid-2' }, [streamBox, svcBox]);
 	},
 
-	buildTabs: function(panes) {
-		var self = this;
-		var defs = [
+	tabDefs: function(isNative, hasFxs) {
+		if (isNative) {
+			var list = [
+				['overview', 'Overview & Diagnostics'],
+				['serdes', 'EPON & SerDes']
+			];
+			if (hasFxs)
+				list.push(['fxs', 'FXS Port']);
+			list.push(['charts', 'Live Charts']);
+			return list;
+		}
+		return [
 			['overview', 'Overview & Diagnostics'],
 			['sfp', 'SFP Cages (sfp1 & sfp2)'],
 			['charts', 'Live Charts'],
 			['control', 'Remote Control & Console']
 		];
+	},
+
+	buildTabs: function(panes, defs) {
+		var self = this;
 		var tabEls = {};
+		var valid = defs.some(function(d) { return d[0] === self.activeTab; });
+		if (!valid)
+			self.activeTab = defs[0][0];
 
 		function selectTab(id) {
 			self.activeTab = id;
+			Object.keys(panes).forEach(function(k) {
+				panes[k].style.display = (k === id) ? '' : 'none';
+			});
 			defs.forEach(function(d) {
-				var active = (d[0] === id);
-				tabEls[d[0]].className = active ? 'cbi-tab' : 'cbi-tab-disabled';
-				panes[d[0]].style.display = active ? '' : 'none';
+				tabEls[d[0]].className = (d[0] === id) ? 'cbi-tab' : 'cbi-tab-disabled';
 			});
 		}
 
@@ -902,6 +1277,38 @@ return view.extend({
 		}));
 		selectTab(self.activeTab);
 		return ul;
+	},
+
+	calcNativeRate: function(cur, prevVal, dtS) {
+		if (!prevVal || dtS <= 0.2 || cur < prevVal)
+			return null;
+		return (cur - prevVal) * 8 / dtS / 1000;
+	},
+
+	buildNativePoint: function(n, prev, nowMs) {
+		var d = prop(n, 'ddm', null), p0 = prop(n, 'pon0', {});
+		var dtS = prev ? ((nowMs - prev.ts) / 1000) : 0;
+		var rxB = Number(prop(p0, 'rx_bytes', 0)), txB = Number(prop(p0, 'tx_bytes', 0));
+		var rxK = this.calcNativeRate(rxB, prev ? prev.rx_b : null, dtS);
+		var txK = this.calcNativeRate(txB, prev ? prev.tx_b : null, dtS);
+		var ms = nativeMemStats(prop(n, 'sys', null));
+		var rawBias = prop(d, 'bias_ma', null), rawTemp = prop(d, 'temp_mc', null);
+		return {
+			ts: nowMs, rx_b: rxB, tx_b: txB, rx_kbps: rxK, tx_kbps: txK,
+			rx_dbm: uwToDbmNum(prop(d, 'rx_uw', null)),
+			tx_dbm: uwToDbmNum(prop(d, 'tx_uw', null)),
+			bias_ma: rawBias != null ? Number(rawBias) : null,
+			temp_c: rawTemp != null ? (Number(rawTemp) / 1000) : null,
+			tot_kbps: (rxK != null && txK != null) ? (rxK + txK) : null,
+			ram_pct: prop(n, 'sys', null) ? ms.pct : null
+		};
+	},
+
+	appendNativeSample: function(n) {
+		var prev = this.nativeHist.length ? this.nativeHist[this.nativeHist.length - 1] : null;
+		this.nativeHist.push(this.buildNativePoint(n, prev, Date.now()));
+		if (this.nativeHist.length > 300)
+			this.nativeHist.shift();
 	},
 
 	appendSamples: function(st) {
@@ -920,9 +1327,20 @@ return view.extend({
 	updateLive: function(slots, st) {
 		var s = st || {};
 		if (s.backend === 'native') {
-			dom.content(slots.hero, E('div', { class: 'onu-card' }, [E('strong', {}, 'Native DG-GR6011 PON (Read-Only)')]));
-			dom.content(slots.kpis, E('div', {}, []));
-			dom.content(slots.overview, renderNativeDashboard(s, this.refreshLabel));
+			var nat = prop(s, 'native', {});
+			this.appendNativeSample(nat);
+			dom.content(slots.hero, renderNativeHero(s, this.refreshLabel));
+			dom.content(slots.kpis, E('div', { class: 'onu-kpi-grid' }, [
+				renderNativeOpticsKpi(nat, this.nativeHist),
+				renderNativeThermalKpi(nat, this.nativeHist),
+				renderNativePonKpi(nat, this.nativeHist),
+				renderNativeSysKpi(nat, this.nativeHist)
+			]));
+			dom.content(slots.overview, renderNativeOverviewPane(nat));
+			dom.content(slots.serdes, renderNativeSerdesPane(nat));
+			if (nat.fxs && nat.fxs.present)
+				dom.content(slots.fxs, renderNativeFxsPane(nat.fxs));
+			dom.content(slots.charts, renderNativeChartsPane(this.nativeHist));
 			return;
 		}
 		var t = prop(s, 'telem', {});
@@ -976,22 +1394,36 @@ return view.extend({
 
 		var toastEl = E('span', { class: 'onu-toast' }, '');
 		var heroActions = this.buildHeroActions(toastEl);
+		var isNat = (curState.backend === 'native');
+		var hasFxs = nativeFxsPresent(curState);
 		var heroSlot = E('div', {}), kpiSlot = E('div', {});
 		var overviewPane = E('div', {}), sfpPane = E('div', {}), chartsPane = E('div', {});
+		var serdesPane = E('div', {}), fxsPane = E('div', {});
 		var ackSlot = E('div', {});
 		var controlPane = E('div', { class: 'onu-root' }, [
 			this.buildControlBoxes(function() { return curState; }, toastEl),
 			ackSlot
 		]);
-
-		var slots = { hero: heroSlot, heroActions: heroActions, kpis: kpiSlot, overview: overviewPane, sfp: sfpPane, charts: chartsPane, acks: ackSlot };
-		var tabs = this.buildTabs({ overview: overviewPane, sfp: sfpPane, charts: chartsPane, control: controlPane });
+		var panes = {
+			overview: overviewPane, sfp: sfpPane, serdes: serdesPane,
+			fxs: fxsPane, charts: chartsPane, control: controlPane
+		};
+		var slots = {
+			hero: heroSlot, heroActions: heroActions, kpis: kpiSlot,
+			overview: overviewPane, sfp: sfpPane, serdes: serdesPane,
+			fxs: fxsPane, charts: chartsPane, acks: ackSlot
+		};
+		var tabs = this.buildTabs(panes, this.tabDefs(isNat, hasFxs));
+		this.nativeHist = [];
 		this.registerPoll(function(st) { curState = st; self.updateLive(slots, curState); });
 		this.updateLive(slots, curState);
 
+		var rootChildren = isNat
+			? [heroSlot, kpiSlot, tabs, overviewPane, serdesPane, fxsPane, chartsPane]
+			: [heroSlot, kpiSlot, tabs, overviewPane, sfpPane, chartsPane, controlPane];
 		return E('div', { class: 'cbi-map' }, [
-			E('h2', {}, 'SFP ONU'),
-			E('div', { class: 'onu-root' }, [heroSlot, kpiSlot, tabs, overviewPane, sfpPane, chartsPane, controlPane])
+			E('h2', {}, isNat ? 'DG-GR6011 PON ONU' : 'SFP ONU'),
+			E('div', { class: 'onu-root' }, rootChildren)
 		]);
 	},
 

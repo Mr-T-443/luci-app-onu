@@ -92,6 +92,37 @@ function read_hwmon_gn25l95() {
 	return null;
 }
 
+function match_str(raw, re) {
+	const m = match(raw, re);
+	return (m && m[1] != null) ? trim(m[1]) : '';
+}
+
+function match_int(raw, re) {
+	const m = match(raw, re);
+	return (m && m[1] != null) ? int(m[1]) : 0;
+}
+
+function parse_fxs_status(raw) {
+	const txt = trim(raw ?? '');
+	return {
+		present: true,
+		raw: txt,
+		state: match_str(txt, /state=([A-Za-z0-9_-]+( \([0-9]+\))?)/),
+		fw_loaded: match_int(txt, /fw_loaded=([0-9]+)/),
+		linefeed: match_str(txt, /linefeed=([A-Za-z0-9_-]+( \([0-9]+\))?)/),
+		hook: match_str(txt, /hook=([^ \t\r\n]+)/),
+		fault: match_str(txt, /fault=([A-Za-z0-9_-]+( \([0-9]+\))?)/),
+		prod_id: match_str(txt, /prod_id=(0x[0-9a-fA-F]+)/),
+		hw_rev: match_str(txt, /hw_rev=(0x[0-9a-fA-F]+)/),
+		fw_ver: match_str(txt, /fw_ver=(0x[0-9a-fA-F]+)/),
+		io_mode_en: match_str(txt, /io_mode_en=(0x[0-9a-fA-F]+)/),
+		sds_cfg: match_str(txt, /sds_cfg=(0x[0-9a-fA-F]+)/),
+		rx_overruns: match_int(txt, /rx_overruns=([0-9]+)/),
+		tx_underruns: match_int(txt, /tx_underruns=([0-9]+)/),
+		dma_errors: match_int(txt, /dma_errors=([0-9]+)/)
+	};
+}
+
 function read_fxs_status() {
 	if (!stat(FXS_DEV) && !stat(FXS_CLI))
 		return null;
@@ -100,15 +131,9 @@ function read_fxs_status() {
 	const p = popen(`${FXS_CLI} --status 2>/dev/null`, 'r');
 	if (!p)
 		return { present: true, raw: '' };
-	const raw = trim(p.read('all') ?? '');
+	const raw = p.read('all') ?? '';
 	p.close();
-	const res = { present: true, raw, state: '', linefeed: '', hook: '', fw_ver: '' };
-	for (let key in [ 'state', 'linefeed', 'hook', 'fw_ver' ]) {
-		const m = match(raw, regexp(`${key}=([^\\s]+)`));
-		if (m && m[1])
-			res[key] = m[1];
-	}
-	return res;
+	return parse_fxs_status(raw);
 }
 
 function read_ubus_safe(obj, method, args) {
@@ -124,6 +149,38 @@ function read_ubus_safe(obj, method, args) {
 	}
 }
 
+function read_sys_info() {
+	const raw = read_ubus_safe('system', 'info', {});
+	if (!raw)
+		return null;
+	const mem = raw.memory ?? {};
+	const ld = raw.load;
+	return {
+		uptime: raw.uptime ?? 0,
+		mem_total: mem.total ?? 0,
+		mem_free: mem.free ?? 0,
+		mem_available: mem.available ?? (mem.free ?? 0),
+		mem_buffered: mem.buffered ?? 0,
+		mem_cached: mem.cached ?? 0,
+		load: (type(ld) == 'array') ? ld : []
+	};
+}
+
+function read_wan_info() {
+	const raw = read_ubus_safe('network.interface.wan', 'status', {});
+	if (!raw)
+		return null;
+	const v4 = raw['ipv4-address'];
+	const ipv4 = (type(v4) == 'array' && length(v4) > 0 && v4[0]?.address) ? v4[0].address : '';
+	return {
+		up: !!raw.up,
+		proto: raw.proto ?? '',
+		l3_device: raw.l3_device ?? '',
+		uptime: raw.uptime ?? 0,
+		ipv4_addr: ipv4
+	};
+}
+
 function read_native_status() {
 	const dbg = {
 		status: read_trim(`${NATIVE_DBG}/status`),
@@ -137,17 +194,14 @@ function read_native_status() {
 		rx_bytes: read_int(`${PON_NET}/statistics/rx_bytes`) ?? 0,
 		tx_bytes: read_int(`${PON_NET}/statistics/tx_bytes`) ?? 0,
 		rx_packets: read_int(`${PON_NET}/statistics/rx_packets`) ?? 0,
-		tx_packets: read_int(`${PON_NET}/statistics/tx_packets`) ?? 0
+		tx_packets: read_int(`${PON_NET}/statistics/tx_packets`) ?? 0,
+		rx_errors: read_int(`${PON_NET}/statistics/rx_errors`) ?? 0,
+		tx_errors: read_int(`${PON_NET}/statistics/tx_errors`) ?? 0,
+		rx_dropped: read_int(`${PON_NET}/statistics/rx_dropped`) ?? 0,
+		tx_dropped: read_int(`${PON_NET}/statistics/tx_dropped`) ?? 0
 	};
 	const svc = read_ubus_safe('service', 'list', { name: 'oamd' });
 	const oamd_running = !!(svc?.oamd?.instances && length(keys(svc.oamd.instances)) > 0);
-	const wan_raw = read_ubus_safe('network.interface.wan', 'status', {});
-	const wan = wan_raw ? {
-		up: !!wan_raw.up,
-		proto: wan_raw.proto ?? '',
-		l3_device: wan_raw.l3_device ?? '',
-		uptime: wan_raw.uptime ?? 0
-	} : null;
 	return {
 		backend: 'native',
 		online: !!stat(NATIVE_DBG),
@@ -157,7 +211,8 @@ function read_native_status() {
 			oamd_running,
 			ddm: read_hwmon_gn25l95(),
 			pon0,
-			wan,
+			wan: read_wan_info(),
+			sys: read_sys_info(),
 			debugfs: dbg,
 			fxs: read_fxs_status()
 		}

@@ -121,37 +121,93 @@ function fmtNativeOptics(d) {
 	return 'RX ' + uwToDbm(d.rx_uw) + ' / TX ' + uwToDbm(d.tx_uw) + '  •  ' + b + '  •  ' + v + '  •  ' + t;
 }
 
+function cleanLine(v) {
+	var s = String(v || '').trim();
+	return s ? s.split(/[\r\n]/)[0].trim() : '—';
+}
+
+function rxInt(txt, re) {
+	var m = String(txt || '').match(re);
+	return m ? Number(m[1]) : 0;
+}
+
+function rxStr(txt, re) {
+	var m = String(txt || '').match(re);
+	return m ? m[1] : '';
+}
+
 function fmtNativePonBadges(n) {
 	var laserOn = prop(n, 'laser', '0') === '1';
-	var oamdUp = prop(n, 'oamd_running', false);
+	var oamdUp = !!prop(n, 'oamd_running', false);
 	var mode = (prop(n, 'mode', '') || 'EPON').toUpperCase();
-	return E('span', {}, [
+	var ep = prop(prop(n, 'debugfs', {}), 'epon_status', '');
+	var kids = [
 		badge(mode, 'notice'), ' ',
-		badge(oamdUp ? 'OAMD UP' : 'OAMD DOWN', oamdUp ? 'success' : 'warning'), ' ',
-		badge(laserOn ? 'LASER ON' : 'LASER OFF', laserOn ? 'important' : 'warning')
-	]);
+		badge(oamdUp ? 'OAMD UP' : 'OAMD STOPPED', oamdUp ? 'success' : 'warning'), ' ',
+		badge(laserOn ? 'LASER ON' : 'LASER OFF', laserOn ? 'success' : 'warning')
+	];
+	if (rxInt(ep, /\brx_sync\s+([0-9]+)/))
+		kids.push(' ', badge('RX SYNC', 'success'));
+	return E('span', {}, kids);
+}
+
+function fmtNativeEponSummary(n) {
+	var ep = prop(prop(n, 'debugfs', {}), 'epon_status', '');
+	var sig = rxInt(ep, /\bsignal_detect\s+([0-9]+)/) ? 'Signal OK' : 'No Signal';
+	var valid = rxInt(ep, /\bvalid\s+([0-9]+)/);
+	var llid = valid ? ('LLID ' + (rxStr(ep, /\bllid\s+(0x[0-9a-fA-F]+)/) || '—')) : 'Unregistered';
+	var dereg = rxInt(ep, /\bdereg=([0-9]+)/);
+	return sig + '  •  ' + llid + '  •  Dereg ' + dereg;
 }
 
 function fmtNativePon0(p0, wan) {
-	var st = (prop(p0, 'operstate', '') || 'down').toUpperCase();
-	var base = st + '  •  RX ' + prop(p0, 'rx_packets', 0) + ' / TX ' + prop(p0, 'tx_packets', 0) + ' pkts';
-	return wan ? (base + '  •  WAN ' + (wan.up ? 'UP' : 'DOWN')) : base;
+	var up = prop(p0, 'operstate', '') === 'up';
+	var wanUp = !!(wan && wan.up);
+	var kids = [
+		badge(up ? 'UP' : 'DOWN', up ? 'success' : 'warning'),
+		'  RX ' + prop(p0, 'rx_packets', 0) + ' / TX ' + prop(p0, 'tx_packets', 0) + ' pkts'
+	];
+	if (wan) {
+		kids.push('  •  WAN ', badge(wanUp ? 'UP' : 'DOWN', wanUp ? 'success' : 'warning'));
+		if (wan.ipv4_addr)
+			kids.push('  ' + wan.ipv4_addr);
+	}
+	return E('span', {}, kids);
+}
+
+function fmtNativeFxsSummary(fxs) {
+	var st = cleanLine(fxs.state);
+	var lf = cleanLine(fxs.linefeed);
+	var hk = cleanLine(fxs.hook);
+	var fw = cleanLine(fxs.fw_ver);
+	var ok = (lf !== '—' && lf.indexOf('DISABLED') !== 0);
+	return E('span', {}, [
+		badge(lf !== '—' ? lf : st, ok ? 'success' : 'notice'),
+		'  ' + st + '  •  ' + hk + '  •  FW ' + fw
+	]);
 }
 
 function renderNativeOverview(st) {
 	var n = prop(st, 'native', {});
+	var sys = prop(n, 'sys', null);
 	var rows = [
-		row('Native PON', fmtNativePonBadges(n)),
-		row('Optics (gn25l95)', fmtNativeOptics(prop(n, 'ddm', null))),
+		row('PON Status', fmtNativePonBadges(n)),
+		row('EPON / OAM', fmtNativeEponSummary(n)),
+		row('Optical DDM (gn25l95)', fmtNativeOptics(prop(n, 'ddm', null))),
 		row('pon0 / WAN', fmtNativePon0(prop(n, 'pon0', {}), prop(n, 'wan', null)))
 	];
+	if (sys && sys.mem_total > 0) {
+		var avail = Number(sys.mem_available || sys.mem_free || 0);
+		var used = Math.max(0, Number(sys.mem_total) - avail);
+		rows.push(row('Memory Used', progressbar(used / 1024, Number(sys.mem_total) / 1024)));
+	}
 	if (n.fxs && n.fxs.present)
-		rows.push(row('FXS Port', (n.fxs.state || '—') + ' / ' + (n.fxs.linefeed || '—') + '  •  ' + (n.fxs.hook || '—')));
+		rows.push(row('FXS Port (PEF32001)', fmtNativeFxsSummary(n.fxs)));
 	return E('table', { class: 'table' }, rows);
 }
 
 return baseclass.extend({
-	title: _('SFP ONU & Transceivers'),
+	title: _('PON / ONU Status'),
 
 	load: function() {
 		return L.resolveDefault(callStatus(), null);

@@ -5,6 +5,7 @@
 			"ubus": {
 				"luci.onu": [ "status", "history", "export_jsonl" ],
 				"service": [ "list" ],
+				"system": [ "info" ],
 				"network.interface.wan": [ "status" ]
 			},
 			"file": {

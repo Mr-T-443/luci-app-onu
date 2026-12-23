@@ -22,6 +22,7 @@ test: san all
 	node --check htdocs/luci-static/resources/view/status/onu/dashboard.js
 	node --check htdocs/luci-static/resources/view/status/onu/config.js
 	node --check htdocs/luci-static/resources/view/status/include/25_onu.js
+	python3 tests/test-fxs-parse.py
 	node tests/test-views.cjs
 
 audit: test
