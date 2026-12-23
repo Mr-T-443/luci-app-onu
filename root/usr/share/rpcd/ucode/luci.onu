@@ -11,6 +11,7 @@ const NATIVE_DBG = '/sys/kernel/debug/rtl9603d-pon';
 const PON_NET    = '/sys/class/net/pon0';
 const FXS_DEV    = '/dev/rtkfxs0';
 const FXS_CLI    = '/usr/sbin/rtkfxs_selftest';
+const DXS_DBG    = '/sys/kernel/debug/rtl9603d-dxs/status';
 
 const ALLOWED_CMDS = {
 	ping: true,
@@ -123,17 +124,49 @@ function parse_fxs_status(raw) {
 	};
 }
 
+function parse_dxs_debugfs(raw) {
+	const txt = trim(raw ?? '');
+	const cal = match_int(txt, /cal_done=([0-9]+)/);
+	const flt = match_int(txt, /fault_latched=([0-9]+)/);
+	const lf = match_str(txt, /linefeed=([A-Za-z0-9_-]+)/);
+	return {
+		present: true,
+		busy: true,
+		raw: txt,
+		state: flt ? 'FAULT' : (cal ? 'IDLE (in-use)' : 'DISABLED'),
+		fw_loaded: match_int(txt, /fw_size=([0-9]+)/) > 0 ? 1 : 0,
+		linefeed: length(lf) ? uc(lf) : '',
+		hook: 'in-use',
+		fault: flt ? 'FAULT' : 'NONE (0)',
+		prod_id: '',
+		hw_rev: '',
+		fw_ver: match_str(txt, /fw_ver=(0x[0-9a-fA-F]+)/),
+		io_mode_en: match_str(txt, /io_mode_en=(0x[0-9a-fA-F]+)/),
+		sds_cfg: '',
+		rx_overruns: 0,
+		tx_underruns: 0,
+		dma_errors: 0
+	};
+}
+
 function read_fxs_status() {
 	if (!stat(FXS_DEV) && !stat(FXS_CLI))
 		return null;
-	if (!stat(FXS_CLI))
-		return { present: true, raw: '' };
-	const p = popen(`${FXS_CLI} --status 2>/dev/null`, 'r');
-	if (!p)
-		return { present: true, raw: '' };
-	const raw = p.read('all') ?? '';
-	p.close();
-	return parse_fxs_status(raw);
+	if (stat(FXS_CLI)) {
+		const p = popen(`${FXS_CLI} --status 2>/dev/null`, 'r');
+		if (p) {
+			const raw = p.read('all') ?? '';
+			p.close();
+			if (length(trim(raw)) > 0)
+				return parse_fxs_status(raw);
+		}
+	}
+	if (stat(DXS_DBG)) {
+		const dbg = read_trim(DXS_DBG);
+		if (length(dbg) > 0)
+			return parse_dxs_debugfs(dbg);
+	}
+	return { present: true, raw: '' };
 }
 
 function read_ubus_safe(obj, method, args) {
