@@ -15,8 +15,14 @@ start_service() {
 	local sfp_poll_enable sfp_ifaces sfp_poll_s
 
 	config_load onu
+	local backend
 	config_get_bool enabled main enabled 1
 	[ "$enabled" -eq 1 ] || return 0
+	config_get backend main backend 'auto'
+	[ "$backend" = 'native' ] && return 0
+	if [ "$backend" = 'auto' ] && [ -d /sys/kernel/debug/rtl9603d-pon ]; then
+		return 0
+	fi
 
 	config_get listen_addr main listen_addr '0.0.0.0'
 	config_get listen_port main listen_port '4177'

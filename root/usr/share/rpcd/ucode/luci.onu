@@ -1,10 +1,16 @@
 'use strict';
 
-import { readfile, popen } from 'fs';
+import { readfile, popen, stat, lsdir } from 'fs';
+import { connect as ubus_connect } from 'ubus';
+import { cursor as uci_cursor } from 'uci';
 
 const STATE_PATH = '/var/run/onu/state.json';
 const SOCK_PATH  = '/var/run/onu/onud.sock';
 const ONUD_BIN   = '/usr/sbin/onud';
+const NATIVE_DBG = '/sys/kernel/debug/rtl9603d-pon';
+const PON_NET    = '/sys/class/net/pon0';
+const FXS_DEV    = '/dev/rtkfxs0';
+const FXS_CLI    = '/usr/sbin/rtkfxs_selftest';
 
 const ALLOWED_CMDS = {
 	ping: true,
@@ -22,6 +28,16 @@ const ALLOWED_CMDS = {
 	diag_logs: true,
 	reboot: true
 };
+
+function read_trim(path) {
+	const v = readfile(path);
+	return v ? trim(v) : '';
+}
+
+function read_int(path) {
+	const s = read_trim(path);
+	return length(s) ? int(s) : null;
+}
 
 function run_ctl(req) {
 	const safe = replace(req, /'/g, '');
@@ -43,11 +59,121 @@ function parse_json_safe(raw) {
 	}
 }
 
-function read_status() {
-	const data = parse_json_safe(readfile(STATE_PATH));
-	if (data)
-		return data;
+function detect_backend() {
+	let mode = 'auto';
+	try {
+		const c = uci_cursor();
+		const v = c.get('onu', 'main', 'backend');
+		if (v == 'native' || v == 'sfp' || v == 'auto')
+			mode = v;
+	} catch (e) {}
+	if (mode == 'native' || mode == 'sfp')
+		return mode;
+	return stat(NATIVE_DBG) ? 'native' : 'sfp';
+}
+
+function read_hwmon_gn25l95() {
+	const entries = lsdir('/sys/class/hwmon') ?? [];
+	for (let name in entries) {
+		const base = `/sys/class/hwmon/${name}`;
+		const nm = read_trim(`${base}/name`);
+		if (nm != 'gn25l95')
+			continue;
+		return {
+			hwmon: name,
+			name: nm,
+			temp_mc: read_int(`${base}/temp1_input`),
+			vcc_mv: read_int(`${base}/in0_input`),
+			bias_ma: read_int(`${base}/curr1_input`),
+			tx_uw: read_int(`${base}/power1_input`),
+			rx_uw: read_int(`${base}/power2_input`)
+		};
+	}
+	return null;
+}
+
+function read_fxs_status() {
+	if (!stat(FXS_DEV) && !stat(FXS_CLI))
+		return null;
+	if (!stat(FXS_CLI))
+		return { present: true, raw: '' };
+	const p = popen(`${FXS_CLI} --status 2>/dev/null`, 'r');
+	if (!p)
+		return { present: true, raw: '' };
+	const raw = trim(p.read('all') ?? '');
+	p.close();
+	const res = { present: true, raw, state: '', linefeed: '', hook: '', fw_ver: '' };
+	for (let key in [ 'state', 'linefeed', 'hook', 'fw_ver' ]) {
+		const m = match(raw, regexp(`${key}=([^\\s]+)`));
+		if (m && m[1])
+			res[key] = m[1];
+	}
+	return res;
+}
+
+function read_ubus_safe(obj, method, args) {
+	try {
+		const u = ubus_connect();
+		if (!u)
+			return null;
+		const res = u.call(obj, method, args ?? {});
+		u.disconnect();
+		return res;
+	} catch (e) {
+		return null;
+	}
+}
+
+function read_native_status() {
+	const dbg = {
+		status: read_trim(`${NATIVE_DBG}/status`),
+		epon_status: read_trim(`${NATIVE_DBG}/epon_status`),
+		laser: read_trim(`${NATIVE_DBG}/laser`),
+		mode: read_trim(`${NATIVE_DBG}/mode`),
+		serdes: read_trim(`${NATIVE_DBG}/serdes`)
+	};
+	const pon0 = {
+		operstate: read_trim(`${PON_NET}/operstate`),
+		rx_bytes: read_int(`${PON_NET}/statistics/rx_bytes`) ?? 0,
+		tx_bytes: read_int(`${PON_NET}/statistics/tx_bytes`) ?? 0,
+		rx_packets: read_int(`${PON_NET}/statistics/rx_packets`) ?? 0,
+		tx_packets: read_int(`${PON_NET}/statistics/tx_packets`) ?? 0
+	};
+	const svc = read_ubus_safe('service', 'list', { name: 'oamd' });
+	const oamd_running = !!(svc?.oamd?.instances && length(keys(svc.oamd.instances)) > 0);
+	const wan_raw = read_ubus_safe('network.interface.wan', 'status', {});
+	const wan = wan_raw ? {
+		up: !!wan_raw.up,
+		proto: wan_raw.proto ?? '',
+		l3_device: wan_raw.l3_device ?? '',
+		uptime: wan_raw.uptime ?? 0
+	} : null;
 	return {
+		backend: 'native',
+		online: !!stat(NATIVE_DBG),
+		native: {
+			mode: dbg.mode,
+			laser: dbg.laser,
+			oamd_running,
+			ddm: read_hwmon_gn25l95(),
+			pon0,
+			wan,
+			debugfs: dbg,
+			fxs: read_fxs_status()
+		}
+	};
+}
+
+function read_status() {
+	if (detect_backend() == 'native')
+		return read_native_status();
+	const data = parse_json_safe(readfile(STATE_PATH));
+	if (data) {
+		data.backend = 'sfp';
+		return data;
+	}
+	return {
+		backend: 'sfp',
 		online: false,
 		age_ms: 0,
 		daemon: null,
@@ -97,6 +223,8 @@ const methods = {
 	history: {
 		args: { limit: 300 },
 		call: function(request) {
+			if (detect_backend() == 'native')
+				return { samples: [], sfp: {} };
 			const lim = clamp_limit(request.args?.limit, 300);
 			const parsed = parse_json_safe(run_ctl(`history ${lim}`));
 			return parsed ?? { samples: [], sfp: {} };
@@ -106,6 +234,8 @@ const methods = {
 	export_jsonl: {
 		args: { limit: 600 },
 		call: function(request) {
+			if (detect_backend() == 'native')
+				return { jsonl: '' };
 			const lim = clamp_limit(request.args?.limit, 600);
 			const raw = run_ctl(`export ${lim}`);
 			return { jsonl: raw ?? '' };
@@ -123,6 +253,8 @@ const methods = {
 			confirm: false
 		},
 		call: function(request) {
+			if (detect_backend() == 'native')
+				return { ok: false, error: 'unsupported in native read-only mode' };
 			const payload = build_cmd_payload(request.args);
 			if (!payload)
 				return { ok: false, error: 'unsupported command' };
@@ -133,6 +265,8 @@ const methods = {
 
 	sync_time: {
 		call: function() {
+			if (detect_backend() == 'native')
+				return { ok: false, error: 'unsupported in native mode' };
 			const raw = run_ctl('sync_time');
 			return parse_json_safe(raw) ?? { ok: false, error: 'onud unavailable' };
 		}

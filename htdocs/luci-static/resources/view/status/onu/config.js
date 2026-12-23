@@ -4,7 +4,15 @@
 'require uci';
 
 function addCollectorTab(s) {
-	var o = s.taboption('collector', form.Flag, 'enabled', 'Enable onud daemon');
+	var o = s.taboption('collector', form.ListValue, 'backend', 'ONU Backend Mode',
+		'auto (recommended): uses native DG-GR6011 rtl9603d-pon telemetry when present, else SFP ONU (onud).');
+	o.value('auto', 'Auto-detect');
+	o.value('native', 'Native DG-GR6011 PON (read-only)');
+	o.value('sfp', 'SFP ONU Stick (onud UDP)');
+	o.default = 'auto';
+	o.rmempty = false;
+
+	o = s.taboption('collector', form.Flag, 'enabled', 'Enable onud daemon');
 	o.default = '1';
 	o.rmempty = false;
 

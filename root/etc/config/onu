@@ -1,5 +1,6 @@
 config onu 'main'
 	option enabled '1'
+	option backend 'auto'
 	option listen_addr '0.0.0.0'
 	option listen_port '4177'
 	option onu_ip '192.168.0.1'

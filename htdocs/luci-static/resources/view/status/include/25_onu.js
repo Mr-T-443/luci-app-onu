@@ -106,6 +106,50 @@ function fmtSfpRow(p) {
 	]));
 }
 
+function uwToDbm(uw) {
+	if (uw == null || isNaN(uw) || Number(uw) <= 0)
+		return '—';
+	return (10 * Math.log(Number(uw) / 1000) / Math.LN10).toFixed(2) + ' dBm';
+}
+
+function fmtNativeOptics(d) {
+	if (!d)
+		return '—';
+	var t = (d.temp_mc != null) ? (Number(d.temp_mc) / 1000).toFixed(1) + ' °C' : '—';
+	var v = (d.vcc_mv != null) ? (Number(d.vcc_mv) / 1000).toFixed(2) + ' V' : '—';
+	var b = (d.bias_ma != null) ? Number(d.bias_ma).toFixed(1) + ' mA' : '—';
+	return 'RX ' + uwToDbm(d.rx_uw) + ' / TX ' + uwToDbm(d.tx_uw) + '  •  ' + b + '  •  ' + v + '  •  ' + t;
+}
+
+function fmtNativePonBadges(n) {
+	var laserOn = prop(n, 'laser', '0') === '1';
+	var oamdUp = prop(n, 'oamd_running', false);
+	var mode = (prop(n, 'mode', '') || 'EPON').toUpperCase();
+	return E('span', {}, [
+		badge(mode, 'notice'), ' ',
+		badge(oamdUp ? 'OAMD UP' : 'OAMD DOWN', oamdUp ? 'success' : 'warning'), ' ',
+		badge(laserOn ? 'LASER ON' : 'LASER OFF', laserOn ? 'important' : 'warning')
+	]);
+}
+
+function fmtNativePon0(p0, wan) {
+	var st = (prop(p0, 'operstate', '') || 'down').toUpperCase();
+	var base = st + '  •  RX ' + prop(p0, 'rx_packets', 0) + ' / TX ' + prop(p0, 'tx_packets', 0) + ' pkts';
+	return wan ? (base + '  •  WAN ' + (wan.up ? 'UP' : 'DOWN')) : base;
+}
+
+function renderNativeOverview(st) {
+	var n = prop(st, 'native', {});
+	var rows = [
+		row('Native PON', fmtNativePonBadges(n)),
+		row('Optics (gn25l95)', fmtNativeOptics(prop(n, 'ddm', null))),
+		row('pon0 / WAN', fmtNativePon0(prop(n, 'pon0', {}), prop(n, 'wan', null)))
+	];
+	if (n.fxs && n.fxs.present)
+		rows.push(row('FXS Port', (n.fxs.state || '—') + ' / ' + (n.fxs.linefeed || '—') + '  •  ' + (n.fxs.hook || '—')));
+	return E('table', { class: 'table' }, rows);
+}
+
 return baseclass.extend({
 	title: _('SFP ONU & Transceivers'),
 
@@ -114,6 +158,8 @@ return baseclass.extend({
 	},
 
 	render: function(st) {
+		if (st && st.backend === 'native')
+			return renderNativeOverview(st);
 		if (!st || (!st.telem && !st.daemon))
 			return E('div', { class: 'cbi-section' }, 'onud collector is not running.');
 

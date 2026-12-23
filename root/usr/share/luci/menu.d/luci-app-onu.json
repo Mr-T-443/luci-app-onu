@@ -1,6 +1,6 @@
 {
 	"admin/status/onu": {
-		"title": "SFP ONU",
+		"title": "SFP / PON ONU",
 		"order": 35,
 		"action": {
 			"type": "firstchild"

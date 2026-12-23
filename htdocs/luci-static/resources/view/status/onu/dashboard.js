@@ -670,6 +670,86 @@ function pushSfpSamples(sfpHist, st) {
 	});
 }
 
+function uwToDbm(uw) {
+	if (uw == null || isNaN(uw) || Number(uw) <= 0)
+		return '—';
+	return (10 * Math.log(Number(uw) / 1000) / Math.LN10).toFixed(2) + ' dBm';
+}
+
+function nativeKvRow(k, v) {
+	return E('div', { class: 'onu-kv' }, [
+		E('span', { class: 'onu-kv-k' }, k),
+		E('span', { class: 'onu-kv-v' }, String(v))
+	]);
+}
+
+function renderNativeBox(title, rows) {
+	return E('div', { class: 'onu-card' }, [E('h3', {}, title)].concat(rows));
+}
+
+function renderNativePre(title, txt) {
+	return E('div', { class: 'onu-card' }, [
+		E('h3', {}, title),
+		E('pre', { style: 'overflow:auto;max-height:180px;font-size:12px;' }, txt || '—')
+	]);
+}
+
+function renderNativeFxs(fxs) {
+	return renderNativeBox('FXS Port (Read-Only)', [
+		nativeKvRow('State', fxs.state || '—'),
+		nativeKvRow('Linefeed', fxs.linefeed || '—'),
+		nativeKvRow('Hook', fxs.hook || '—'),
+		nativeKvRow('FW Version', fxs.fw_ver || '—')
+	]);
+}
+
+function renderNativePonBox(n, refreshLabel) {
+	var p0 = prop(n, 'pon0', {}), wan = prop(n, 'wan', null);
+	var laserOn = prop(n, 'laser', '0') === '1';
+	var p0State = (prop(p0, 'operstate', '') || 'down');
+	var p0Pkts = prop(p0, 'rx_packets', 0) + ' rx / ' + prop(p0, 'tx_packets', 0) + ' tx';
+	var wanStr = wan ? ((wan.up ? 'UP' : 'DOWN') + ' ' + (wan.proto || '')) : '—';
+	return renderNativeBox('PON & WAN Status', [
+		nativeKvRow('Backend', 'native (rtl9603d-pon, read-only)'),
+		nativeKvRow('Mode', prop(n, 'mode', '—') || '—'),
+		nativeKvRow('oamd', prop(n, 'oamd_running', false) ? 'running' : 'stopped'),
+		nativeKvRow('Laser (read-only)', laserOn ? 'ON (1)' : 'OFF (0)'),
+		nativeKvRow('pon0', p0State + ' (' + p0Pkts + ')'),
+		nativeKvRow('Bytes', fmtBytes(prop(p0, 'rx_bytes', 0)) + ' / ' + fmtBytes(prop(p0, 'tx_bytes', 0))),
+		nativeKvRow('WAN', wanStr),
+		nativeKvRow('Refresh', refreshLabel || 'LuCI')
+	]);
+}
+
+function renderNativeDdmBox(d) {
+	if (!d)
+		return renderNativeBox('Optical DDM (gn25l95)', [nativeKvRow('Status', 'gn25l95 hwmon not found')]);
+	var b = d.bias_ma != null ? Number(d.bias_ma).toFixed(1) + ' mA' : '—';
+	var v = d.vcc_mv != null ? (Number(d.vcc_mv) / 1000).toFixed(2) + ' V' : '—';
+	var t = d.temp_mc != null ? (Number(d.temp_mc) / 1000).toFixed(1) + ' °C' : '—';
+	return renderNativeBox('Optical DDM (gn25l95)', [
+		nativeKvRow('RX Power', uwToDbm(d.rx_uw)),
+		nativeKvRow('TX Power', uwToDbm(d.tx_uw)),
+		nativeKvRow('TX Bias', b),
+		nativeKvRow('Voltage', v),
+		nativeKvRow('Temp', t)
+	]);
+}
+
+function renderNativeDashboard(s, refreshLabel) {
+	var n = prop(s, 'native', {}), dbg = prop(n, 'debugfs', {});
+	var cards = [renderNativePonBox(n, refreshLabel), renderNativeDdmBox(prop(n, 'ddm', null))];
+	if (n.fxs && n.fxs.present)
+		cards.push(renderNativeFxs(n.fxs));
+	return E('div', { class: 'onu-root' }, [
+		E('div', { class: 'onu-grid-2' }, cards),
+		E('div', { class: 'onu-grid-2' }, [
+			renderNativePre('PON Status', dbg.status),
+			renderNativePre('EPON / SerDes', dbg.epon_status || dbg.serdes)
+		])
+	]);
+}
+
 return view.extend({
 	hist: [],
 	sfpHist: {},
@@ -839,6 +919,12 @@ return view.extend({
 
 	updateLive: function(slots, st) {
 		var s = st || {};
+		if (s.backend === 'native') {
+			dom.content(slots.hero, E('div', { class: 'onu-card' }, [E('strong', {}, 'Native DG-GR6011 PON (Read-Only)')]));
+			dom.content(slots.kpis, E('div', {}, []));
+			dom.content(slots.overview, renderNativeDashboard(s, this.refreshLabel));
+			return;
+		}
 		var t = prop(s, 'telem', {});
 		var m = prop(s, 'meta', {});
 		var sfps = prop(s, 'sfp', []);

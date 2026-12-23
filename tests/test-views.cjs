@@ -37,7 +37,7 @@ function loadLuciModule(filePath, rpcImpl) {
 				this.section = function() {
 					const sec = { tabs: [], options: [], tab: function(id, label) { this.tabs.push({ id, label }); },
 						option: function(cls, name, label) { const o = { name, label, depends: () => {} }; this.options.push(o); return o; },
-						taboption: function(tab, cls, name, label) { const o = { tab, name, label, depends: () => {} }; this.options.push(o); return o; }
+						taboption: function(tab, cls, name, label) { const o = { tab, name, label, depends: () => {}, value: () => {} }; this.options.push(o); return o; }
 					};
 					this.sections.push(sec);
 					return sec;
@@ -46,7 +46,8 @@ function loadLuciModule(filePath, rpcImpl) {
 			},
 			NamedSection: function() {},
 			Flag: function() {},
-			Value: function() {}
+			Value: function() {},
+			ListValue: function() { this.value = () => {}; }
 		}
 	};
 	const headEl = makeEl('head', {}, []);
@@ -135,7 +136,33 @@ const rpcMock = (spec) => {
 	assert(JSON.stringify(incTree).includes('LLID 0x2b'));
 	assert(JSON.stringify(incTree).includes('GOXS-BI3512-20D'));
 
-	console.log('  [PASS] LuCI dashboard, config & 25_onu overview views rendered cleanly');
+	assert(JSON.stringify(cfgTree).includes('backend'), 'config must expose backend selector');
+
+	// Native DG-GR6011 mode (with optional FXS card)
+	const nativeStatus = {
+		backend: 'native', online: true,
+		native: {
+			mode: 'epon', laser: '0', oamd_running: true,
+			ddm: { name: 'gn25l95', temp_mc: 40000, vcc_mv: 3250, bias_ma: 11, tx_uw: 1624, rx_uw: 5 },
+			pon0: { operstate: 'up', rx_bytes: 4096, tx_bytes: 2048, rx_packets: 10, tx_packets: 8 },
+			wan: { up: true, proto: 'pppoe', l3_device: 'pppoe-wan', uptime: 120 },
+			debugfs: { status: 'epon ok', epon_status: 'state up', laser: '0', mode: 'epon', serdes: '0x0c' },
+			fxs: { present: true, state: 'IDLE', linefeed: 'STANDBY', hook: 'on-hook', fw_ver: '0x02010300' }
+		}
+	};
+	const natRpc = () => nativeStatus;
+	const natDash = loadLuciModule(path.join(root, 'htdocs/luci-static/resources/view/status/onu/dashboard.js'), natRpc);
+	const natJson = JSON.stringify(natDash.mod.render(await natDash.mod.load()));
+	assert(natJson.includes('gn25l95') && natJson.includes('0x02010300') && natJson.includes('LASER OFF') || natJson.includes('OFF (0)'));
+	const natInc = loadLuciModule(path.join(root, 'htdocs/luci-static/resources/view/status/include/25_onu.js'), natRpc);
+	const natIncJson = JSON.stringify(natInc.mod.render(await natInc.mod.load()));
+	assert(natIncJson.includes('OAMD UP') && natIncJson.includes('FXS Port') && natIncJson.includes('IDLE'));
+	// Native PON-only (no FXS card)
+	const noFxs = Object.assign({}, nativeStatus, { native: Object.assign({}, nativeStatus.native, { fxs: null }) });
+	const noFxsInc = loadLuciModule(path.join(root, 'htdocs/luci-static/resources/view/status/include/25_onu.js'), () => noFxs);
+	assert(!JSON.stringify(noFxsInc.mod.render(await noFxsInc.mod.load())).includes('FXS Port'));
+
+	console.log('  [PASS] LuCI dashboard, config & 25_onu overview views rendered cleanly (SFP + native + FXS)');
 })().catch((e) => {
 	console.error(e);
 	process.exit(1);

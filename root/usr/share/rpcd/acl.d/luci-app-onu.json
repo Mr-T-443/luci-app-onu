@@ -1,9 +1,22 @@
 {
 	"luci-app-onu": {
-		"description": "Grant access to SFP ONU telemetry dashboard, remote commands, and UCI configuration",
+		"description": "Grant access to SFP ONU and native DG-GR6011 PON telemetry (read-only native interfaces), remote SFP commands, and UCI configuration",
 		"read": {
 			"ubus": {
-				"luci.onu": [ "status", "history", "export_jsonl" ]
+				"luci.onu": [ "status", "history", "export_jsonl" ],
+				"service": [ "list" ],
+				"network.interface.wan": [ "status" ]
+			},
+			"file": {
+				"/sys/kernel/debug/rtl9603d-pon/status": [ "read" ],
+				"/sys/kernel/debug/rtl9603d-pon/epon_status": [ "read" ],
+				"/sys/kernel/debug/rtl9603d-pon/laser": [ "read" ],
+				"/sys/kernel/debug/rtl9603d-pon/mode": [ "read" ],
+				"/sys/kernel/debug/rtl9603d-pon/serdes": [ "read" ],
+				"/sys/class/hwmon/*": [ "read" ],
+				"/sys/class/net/pon0/operstate": [ "read" ],
+				"/sys/class/net/pon0/statistics/*": [ "read" ],
+				"/usr/sbin/rtkfxs_selftest --status": [ "exec" ]
 			},
 			"uci": [ "onu" ]
 		},
