@@ -38,3 +38,16 @@ make audit   # ASan/UBSan + release builds, end-to-end UDP/IPC tests, JS view te
 * **Direct Kernel SFP Telemetry (`src/sfp.c`):** `onud` natively reads SFF-8472 A0h/A2h EEPROM identity, factory thresholds, and live 22-byte DDM via `SIOCETHTOOL` (`ETHTOOL_GMODULEINFO` / `ETHTOOL_GMODULEEEPROM`, with automatic `/sys/devices/platform/sfp-N/hwmon` fallback), `/sys/class/net/sfp*` link/throughput/error counters, and `/sys/kernel/debug/sfp-N/state` (signalling rate, module/main state, `moddef0`) — zero `ethtool` binary or `libm` dependency.
 * **Native LuCI Refresh Integration:** By default (`ui_refresh_s = 0`), the dashboard calls `poll.add(fn)` without a hardcoded interval so it automatically obeys OpenWrt LuCI's global refresh interval (`L.env.pollinterval`) and top-bar **Auto Refresh** toggle. A custom override (`1..60` s) is configurable under **Status → SFP ONU → Configuration → Clock & WebUI**.
 * **SFF-8472 Laser Bias Normalization & Clock Drift:** Normalizes legacy 1000× bias telemetry (`15100 → 15.100 mA`) for backward compatibility with older stick builds, and sets default periodic `time_push_s = 300` s (5 min) to keep RTL9602C wall-clock drift under 1 s.
+
+---
+
+## License & Credits
+
+Repository license: **`GPL-2.0-or-later`** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+
+### Reusing This Repository
+If you fork, redistribute, or bundle `luci-app-onu` in firmware or packages, please keep all copyright and license notices intact (required under GPL-2.0) and credit **Mr-T-443** with a link to [`Mr-T-443/luci-app-onu`](https://github.com/Mr-T-443/luci-app-onu) and any issues or discussions you reference.
+
+### Credits
+- **[OpenWrt](https://github.com/openwrt/openwrt)** & **[LuCI](https://github.com/openwrt/luci)** — OpenWrt 25.12 `ucode`, `rpcd`, and JS UI framework.
+- Companion projects: [`rtl9602c-openwrt`](https://github.com/Mr-T-443/rtl9602c-openwrt) and [`digisol-gr6011-openwrt`](https://github.com/Mr-T-443/digisol-gr6011-openwrt).
