@@ -304,12 +304,22 @@ const rpcMock = (spec) => {
 	for (const [label, ddm] of badDdmCases) {
 		const res = await renderNativePair(ddm);
 		assert(!res.inc.includes('NaN') && !res.inc.includes('Infinity'), `25_onu (${label}) must never render NaN or Infinity`);
-		assert(!res.dash.includes('NaN dBm'), `dashboard (${label}) must never render NaN dBm`);
-		if (label === 'all null fields' || label === 'all empty strings' || label === 'empty obj' || label === 'partial null + zeros')
+		assert(!res.dash.includes('NaN') && !res.dash.includes('Infinity'), `dashboard (${label}) must never render NaN or Infinity`);
+		assert(!res.dash.includes('bad µW') && !res.dash.includes('oops µW') && !res.dash.includes('abc µW') && !res.dash.includes('xyz µW') && !res.dash.includes('( µW)'),
+			`dashboard (${label}) must not emit raw invalid µW strings`);
+		if (label === 'all null fields' || label === 'all empty strings' || label === 'empty obj' || label === 'partial null + zeros' || label === 'all NaN fields' || label === 'bad string fields' || label === 'Infinity fields') {
 			assert(!res.inc.includes('DDM Uninit'), `25_onu (${label}) must not falsely report DDM Uninit`);
+			assert(!res.dash.includes('DDM Uninit') && !res.dash.includes('DDM UNINIT'), `dashboard (${label}) must not falsely report DDM Uninit`);
+		}
+		if (label === 'all null fields' || label === 'all empty strings' || label === 'empty obj' || label === 'all NaN fields' || label === 'bad string fields' || label === 'Infinity fields') {
+			assert(res.dash.includes('"N/A"') && !res.dash.includes('"Normal"') && !res.dash.includes('"Crit"') && !res.dash.includes('"DDM OK"'),
+				`dashboard (${label}) must show N/A thermal badge and not Normal/Crit/DDM OK`);
+		}
 		if (label === 'negative fields') {
 			assert(res.inc.includes('RX — / TX —') && res.inc.includes('-5.0 °C'), '25_onu negative rx/tx must render — while keeping negative temp');
-			assert(res.dash.includes('RX LOS') && res.dash.includes('-5.00 °C'), 'dashboard negative rx/tx must show RX LOS while keeping negative temp');
+			assert(res.dash.includes('RX LOS') && res.dash.includes('-5.00 °C') && res.dash.includes('-5.0 °C'), 'dashboard negative rx/tx must show RX LOS while keeping negative temp');
+			assert(!res.dash.includes('-2.0 mA') && !res.dash.includes('-0.10 V') && !res.dash.includes('-0.100 V') && !res.dash.includes('-5 µW') && !res.dash.includes('-10 µW'),
+				'dashboard negative bias_ma/vcc_mv/rx_uw/tx_uw must render — cleanly');
 		}
 		if (label === 'null ddm') {
 			assert(res.inc.includes('Optical DDM (gn25l95)') && res.dash.includes('DDM N/A'), 'null ddm must degrade gracefully');
