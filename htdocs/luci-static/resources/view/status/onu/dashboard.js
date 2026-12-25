@@ -821,20 +821,31 @@ function orDash(v) {
 	return (v != null && v !== '') ? String(v) : '—';
 }
 
+function isNativeDdmUninit(d) {
+	return !!(d && Number(d.temp_mc) === 0 && Number(d.vcc_mv) === 0 &&
+		Number(d.rx_uw) === 0 && Number(d.tx_uw) === 0 && Number(d.bias_ma) === 0);
+}
+
 function fmtOptBadge(d, rxDbm) {
 	if (!d)
 		return { text: 'DDM N/A', tone: 'warn' };
+	if (isNativeDdmUninit(d))
+		return { text: 'DDM Uninit', tone: 'warn' };
 	return (rxDbm == null) ? { text: 'RX LOS', tone: 'warn' } : { text: 'OK', tone: 'ok' };
 }
 
 function renderNativeOpticsKpi(n, nHist) {
 	var d = prop(n, 'ddm', null);
+	var uninit = isNativeDdmUninit(d);
 	var rxDbm = d ? uwToDbmNum(d.rx_uw) : null;
 	var bdg = fmtOptBadge(d, rxDbm);
-	var rxStr = (rxDbm != null) ? (rxDbm.toFixed(2) + ' dBm') : 'No Signal';
+	var rxStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
+		((rxDbm != null) ? (rxDbm.toFixed(2) + ' dBm') : 'No Signal');
+	var txStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
+		uwToDbm(prop(d, 'tx_uw', null));
 
 	return widgetBox('Optical Power (gn25l95)', pill(bdg.text, bdg.tone), E('div', { class: 'onu-kpi-body' }, [
-		kpiPair('RX Power', rxStr, 'TX Power', uwToDbm(prop(d, 'tx_uw', null))),
+		kpiPair('RX Power', rxStr, 'TX Power', txStr),
 		E('div', { class: 'onu-kpi-foot' }, [
 			E('span', {}, 'Bias: ' + fmtNum(prop(d, 'bias_ma', null), 1, 'mA')),
 			E('span', {}, 'Vcc: ' + fmtNum(prop(d, 'vcc_mv', null) != null ? d.vcc_mv / 1000 : null, 2, 'V'))
@@ -854,14 +865,18 @@ function tempBadge(temp) {
 }
 
 function renderNativeThermalKpi(n, nHist) {
-	var mc = prop(prop(n, 'ddm', null), 'temp_mc', null);
-	var temp = (mc != null) ? (Number(mc) / 1000) : null;
-	var tb = tempBadge(temp);
+	var d = prop(n, 'ddm', null);
+	var uninit = isNativeDdmUninit(d);
+	var mc = prop(d, 'temp_mc', null);
+	var temp = (!uninit && mc != null) ? (Number(mc) / 1000) : null;
+	var tb = uninit ? { lbl: 'DDM Uninit', tone: 'warn', bar: '' } : tempBadge(temp);
 	var pct = (temp != null) ? (temp / 85) * 100 : 0;
+	var tVal = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
+		fmtNum(temp, 1, '°C');
 
 	return widgetBox('Thermal & Limits', pill(tb.lbl, tb.tone), E('div', { class: 'onu-kpi-body' }, [
-		kpiPair('DDM Temp', fmtNum(temp, 1, '°C'), 'Warn / Crit', '70 / 85 °C'),
-		meterBar('Thermal Budget (gn25l95)', fmtNum(temp, 1, '°C') + ' / 85 °C', pct, tb.bar),
+		kpiPair('DDM Temp', tVal, 'Warn / Crit', '70 / 85 °C'),
+		meterBar('Thermal Budget (gn25l95)', uninit ? 'Uninitialized' : (fmtNum(temp, 1, '°C') + ' / 85 °C'), pct, tb.bar),
 		sparkWidget(seriesNative(nHist, 'temp_c'), '#e0a800', 20, 85)
 	]), true);
 }
@@ -953,18 +968,23 @@ function renderNativeDdmPanel(n) {
 	if (!d)
 		return widgetBox('Optical DDM (gn25l95)', pill('Unavailable', 'warn'),
 			kvRows([['Status', 'gn25l95 hwmon sensor not found']]), true);
+	var uninit = isNativeDdmUninit(d);
 	var rxDbm = uwToDbmNum(d.rx_uw);
 	var flags = E('div', { class: 'onu-pill-row' }, [
 		flagPill(laserOn, 'LASER ON', 'LASER OFF', 'ok', 'warn'),
-		flagPill(rxDbm != null, 'RX OK', 'NO SIGNAL', 'ok', 'warn')
+		uninit ? pill('DDM UNINIT', 'warn') : flagPill(rxDbm != null, 'RX OK', 'NO SIGNAL', 'ok', 'warn')
 	]);
-	var rxStr = uwToDbm(d.rx_uw) + (d.rx_uw != null ? ('  (' + d.rx_uw + ' µW)') : '');
-	var txStr = uwToDbm(d.tx_uw) + (d.tx_uw != null ? ('  (' + d.tx_uw + ' µW)') : '');
+	var rxStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
+		(uwToDbm(d.rx_uw) + (d.rx_uw != null ? ('  (' + d.rx_uw + ' µW)') : ''));
+	var txStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
+		(uwToDbm(d.tx_uw) + (d.tx_uw != null ? ('  (' + d.tx_uw + ' µW)') : ''));
 	var biasStr = d.bias_ma != null ? (Number(d.bias_ma).toFixed(1) + ' mA') : '—';
 	var vStr = d.vcc_mv != null ? ((Number(d.vcc_mv) / 1000).toFixed(3) + ' V') : '—';
-	var tStr = d.temp_mc != null ? ((Number(d.temp_mc) / 1000).toFixed(2) + ' °C') : '—';
+	var tStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
+		(d.temp_mc != null ? ((Number(d.temp_mc) / 1000).toFixed(2) + ' °C') : '—');
+	var hdrBadge = uninit ? pill('DDM Uninit', 'warn') : flagPill(rxDbm != null, 'DDM OK', 'RX LOS', 'ok', 'warn');
 
-	return widgetBox('Optical DDM (gn25l95)', flagPill(rxDbm != null, 'DDM OK', 'RX LOS', 'ok', 'warn'), kvRows([
+	return widgetBox('Optical DDM (gn25l95)', hdrBadge, kvRows([
 		['Sensor / HWMon', monoVal((d.name || 'gn25l95') + (d.hwmon ? (' (' + d.hwmon + ')') : ''))],
 		['RX Power', rxStr],
 		['TX Power', txStr],
