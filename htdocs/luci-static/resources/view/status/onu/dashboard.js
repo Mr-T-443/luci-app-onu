@@ -39,21 +39,39 @@ function prop(obj, key, def) {
 	return (obj && obj[key] != null) ? obj[key] : def;
 }
 
+function toFiniteNum(v) {
+	if (typeof v === 'number')
+		return Number.isFinite(v) ? v : null;
+	if (typeof v === 'string') {
+		if (v.trim() === '')
+			return null;
+		var n = Number(v);
+		return Number.isFinite(n) ? n : null;
+	}
+	return null;
+}
+
+function toNonNegNum(v) {
+	var n = toFiniteNum(v);
+	return (n != null && n >= 0) ? n : null;
+}
+
 function hex(v) {
 	return '0x' + Number(v || 0).toString(16);
 }
 
 function normBiasMa(v) {
-	if (v == null || isNaN(v))
+	var n = toFiniteNum(v);
+	if (n == null)
 		return null;
-	var n = Number(v);
 	return (n > 500) ? (n / 1000) : n;
 }
 
 function fmtNum(v, dec, unit) {
-	if (v == null || isNaN(v))
+	var n = toFiniteNum(v);
+	if (n == null)
 		return '—';
-	var s = (dec != null) ? Number(v).toFixed(dec) : String(v);
+	var s = (dec != null) ? n.toFixed(dec) : String(n);
 	return unit ? (s + ' ' + unit) : s;
 }
 
@@ -70,9 +88,9 @@ function fmtBytes(b) {
 }
 
 function fmtRate(kbps) {
-	if (kbps == null || isNaN(kbps))
+	var n = toFiniteNum(kbps);
+	if (n == null)
 		return '—';
-	var n = Number(kbps);
 	return (n >= 1000) ? ((n / 1000).toFixed(2) + ' Mbps') : (Math.round(n) + ' kbps');
 }
 
@@ -671,9 +689,11 @@ function pushSfpSamples(sfpHist, st) {
 }
 
 function uwToDbmNum(uw) {
-	if (uw == null || isNaN(uw) || Number(uw) <= 0)
+	var n = toFiniteNum(uw);
+	if (n == null || n <= 0)
 		return null;
-	return 10 * Math.log(Number(uw) / 1000) / Math.LN10;
+	var dbm = 10 * Math.log(n / 1000) / Math.LN10;
+	return Number.isFinite(dbm) ? dbm : null;
 }
 
 function uwToDbm(uw) {
@@ -822,8 +842,25 @@ function orDash(v) {
 }
 
 function isNativeDdmUninit(d) {
-	return !!(d && Number(d.temp_mc) === 0 && Number(d.vcc_mv) === 0 &&
-		Number(d.rx_uw) === 0 && Number(d.tx_uw) === 0 && Number(d.bias_ma) === 0);
+	if (!d)
+		return false;
+	return toFiniteNum(d.temp_mc) === 0 && toFiniteNum(d.vcc_mv) === 0 &&
+		toFiniteNum(d.rx_uw) === 0 && toFiniteNum(d.tx_uw) === 0 &&
+		toFiniteNum(d.bias_ma) === 0;
+}
+
+function uninitSpan() {
+	return E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized');
+}
+
+function fmtNativeUw(uw) {
+	var n = toNonNegNum(uw);
+	if (n == null)
+		return '—';
+	if (n === 0)
+		return '—  (0 µW)';
+	var d = uwToDbmNum(n);
+	return (d != null) ? (d.toFixed(2) + ' dBm  (' + n + ' µW)') : '—';
 }
 
 function fmtOptBadge(d, rxDbm) {
@@ -839,27 +876,30 @@ function renderNativeOpticsKpi(n, nHist) {
 	var uninit = isNativeDdmUninit(d);
 	var rxDbm = d ? uwToDbmNum(d.rx_uw) : null;
 	var bdg = fmtOptBadge(d, rxDbm);
-	var rxStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
+	var biasN = toNonNegNum(prop(d, 'bias_ma', null));
+	var vccN = toNonNegNum(prop(d, 'vcc_mv', null));
+	var rxStr = uninit ? uninitSpan() :
 		((rxDbm != null) ? (rxDbm.toFixed(2) + ' dBm') : 'No Signal');
-	var txStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
+	var txStr = uninit ? uninitSpan() :
 		uwToDbm(prop(d, 'tx_uw', null));
 
 	return widgetBox('Optical Power (gn25l95)', pill(bdg.text, bdg.tone), E('div', { class: 'onu-kpi-body' }, [
 		kpiPair('RX Power', rxStr, 'TX Power', txStr),
 		E('div', { class: 'onu-kpi-foot' }, [
-			E('span', {}, 'Bias: ' + fmtNum(prop(d, 'bias_ma', null), 1, 'mA')),
-			E('span', {}, 'Vcc: ' + fmtNum(prop(d, 'vcc_mv', null) != null ? d.vcc_mv / 1000 : null, 2, 'V'))
+			E('span', {}, 'Bias: ' + fmtNum(biasN, 1, 'mA')),
+			E('span', {}, 'Vcc: ' + fmtNum(vccN != null ? (vccN / 1000) : null, 2, 'V'))
 		]),
 		sparkWidget(seriesNative(nHist, 'rx_dbm'), '#4da1c0', -32, -5)
 	]), true);
 }
 
 function tempBadge(temp) {
-	if (temp == null)
+	var n = toFiniteNum(temp);
+	if (n == null)
 		return { lbl: 'N/A', tone: 'mut', bar: '' };
-	if (temp >= 85)
+	if (n >= 85)
 		return { lbl: 'Crit', tone: 'err', bar: 'err' };
-	if (temp >= 70)
+	if (n >= 70)
 		return { lbl: 'Warm', tone: 'warn', bar: 'warn' };
 	return { lbl: 'Normal', tone: 'ok', bar: 'ok' };
 }
@@ -867,12 +907,11 @@ function tempBadge(temp) {
 function renderNativeThermalKpi(n, nHist) {
 	var d = prop(n, 'ddm', null);
 	var uninit = isNativeDdmUninit(d);
-	var mc = prop(d, 'temp_mc', null);
-	var temp = (!uninit && mc != null) ? (Number(mc) / 1000) : null;
+	var mc = toFiniteNum(prop(d, 'temp_mc', null));
+	var temp = (!uninit && mc != null) ? (mc / 1000) : null;
 	var tb = uninit ? { lbl: 'DDM Uninit', tone: 'warn', bar: '' } : tempBadge(temp);
 	var pct = (temp != null) ? (temp / 85) * 100 : 0;
-	var tVal = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
-		fmtNum(temp, 1, '°C');
+	var tVal = uninit ? uninitSpan() : fmtNum(temp, 1, '°C');
 
 	return widgetBox('Thermal & Limits', pill(tb.lbl, tb.tone), E('div', { class: 'onu-kpi-body' }, [
 		kpiPair('DDM Temp', tVal, 'Warn / Crit', '70 / 85 °C'),
@@ -974,14 +1013,13 @@ function renderNativeDdmPanel(n) {
 		flagPill(laserOn, 'LASER ON', 'LASER OFF', 'ok', 'warn'),
 		uninit ? pill('DDM UNINIT', 'warn') : flagPill(rxDbm != null, 'RX OK', 'NO SIGNAL', 'ok', 'warn')
 	]);
-	var rxStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
-		(uwToDbm(d.rx_uw) + (d.rx_uw != null ? ('  (' + d.rx_uw + ' µW)') : ''));
-	var txStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
-		(uwToDbm(d.tx_uw) + (d.tx_uw != null ? ('  (' + d.tx_uw + ' µW)') : ''));
-	var biasStr = d.bias_ma != null ? (Number(d.bias_ma).toFixed(1) + ' mA') : '—';
-	var vStr = d.vcc_mv != null ? ((Number(d.vcc_mv) / 1000).toFixed(3) + ' V') : '—';
-	var tStr = uninit ? E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, 'Uninitialized') :
-		(d.temp_mc != null ? ((Number(d.temp_mc) / 1000).toFixed(2) + ' °C') : '—');
+	var vccN = toNonNegNum(d.vcc_mv);
+	var tempN = toFiniteNum(d.temp_mc);
+	var rxStr = uninit ? uninitSpan() : fmtNativeUw(d.rx_uw);
+	var txStr = uninit ? uninitSpan() : fmtNativeUw(d.tx_uw);
+	var biasStr = fmtNum(toNonNegNum(d.bias_ma), 1, 'mA');
+	var vStr = fmtNum(vccN != null ? (vccN / 1000) : null, 3, 'V');
+	var tStr = uninit ? uninitSpan() : fmtNum(tempN != null ? (tempN / 1000) : null, 2, '°C');
 	var hdrBadge = uninit ? pill('DDM Uninit', 'warn') : flagPill(rxDbm != null, 'DDM OK', 'RX LOS', 'ok', 'warn');
 
 	return widgetBox('Optical DDM (gn25l95)', hdrBadge, kvRows([
@@ -1312,13 +1350,14 @@ return view.extend({
 		var rxK = this.calcNativeRate(rxB, prev ? prev.rx_b : null, dtS);
 		var txK = this.calcNativeRate(txB, prev ? prev.tx_b : null, dtS);
 		var ms = nativeMemStats(prop(n, 'sys', null));
-		var rawBias = prop(d, 'bias_ma', null), rawTemp = prop(d, 'temp_mc', null);
+		var rawBias = toNonNegNum(prop(d, 'bias_ma', null));
+		var rawTemp = toFiniteNum(prop(d, 'temp_mc', null));
 		return {
 			ts: nowMs, rx_b: rxB, tx_b: txB, rx_kbps: rxK, tx_kbps: txK,
 			rx_dbm: uwToDbmNum(prop(d, 'rx_uw', null)),
 			tx_dbm: uwToDbmNum(prop(d, 'tx_uw', null)),
-			bias_ma: rawBias != null ? Number(rawBias) : null,
-			temp_c: rawTemp != null ? (Number(rawTemp) / 1000) : null,
+			bias_ma: rawBias,
+			temp_c: rawTemp != null ? (rawTemp / 1000) : null,
 			tot_kbps: (rxK != null && txK != null) ? (rxK + txK) : null,
 			ram_pct: prop(n, 'sys', null) ? ms.pct : null
 		};

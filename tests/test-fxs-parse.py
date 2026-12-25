@@ -59,7 +59,35 @@ assert re.search(fields["hook"], alt).group(1) == "off-hook"
 assert re.search(fields["fault"], alt).group(1) == "CAL_TIMEOUT (1)"
 assert re.search(fields["fw_loaded"], alt).group(1) == "0"
 
+# CRLF and empty/missing input edge cases must not bleed across lines or crash
+crlf = "state=IDLE (3)\r\nhook=on-hook\r\nfault=NONE (0)\r\n"
+assert re.search(fields["state"], crlf).group(1) == "IDLE (3)"
+assert re.search(fields["hook"], crlf).group(1) == "on-hook"
+assert re.search(fields["fault"], crlf).group(1) == "NONE (0)"
+for k, rx in fields.items():
+    assert re.search(rx, "") is None, f"{k} unexpectedly matched empty input"
+
+# Also validate parse_dxs_debugfs() fallback regexes (POSIX-safe, normal + faulted)
+dxs_m = re.search(r"function parse_dxs_debugfs\(raw\)\s*\{.*?\n\}", src, re.S)
+assert dxs_m, "parse_dxs_debugfs() not found"
+dxs_body = dxs_m.group(0)
+dxs_patterns = re.findall(r"match_(?:str|int)\(txt,\s*/(.+?)/\)", dxs_body)
+assert len(dxs_patterns) == 6, f"expected 6 regexes in parse_dxs_debugfs(), got {len(dxs_patterns)}"
+for rx in dxs_patterns:
+    assert "\\s" not in rx, f"POSIX-unsafe \\s in parse_dxs_debugfs regex: {rx}"
+dxs_sample = "cal_done=1 fault_latched=0 linefeed=STANDBY fw_size=4096 fw_ver=0x02010300 io_mode_en=0x000050d0\n"
+dxs_expected = ["1", "0", "STANDBY", "4096", "0x02010300", "0x000050d0"]
+for rx, exp in zip(dxs_patterns, dxs_expected):
+    mm = re.search(rx, dxs_sample)
+    assert mm and mm.group(1) == exp, f"dxs regex {rx!r}: expected {exp!r}, got {mm and mm.group(1)!r}"
+dxs_fault = "cal_done=0 fault_latched=1 linefeed=DISABLED fw_size=0\n"
+assert re.search(dxs_patterns[0], dxs_fault).group(1) == "0"
+assert re.search(dxs_patterns[1], dxs_fault).group(1) == "1"
+assert re.search(dxs_patterns[2], dxs_fault).group(1) == "DISABLED"
+assert re.search(dxs_patterns[3], dxs_fault).group(1) == "0"
+assert re.search(dxs_patterns[4], dxs_fault) is None
+
 # Verify balanced braces/parens in luci.onu
 assert src.count("{") == src.count("}"), "unbalanced braces in luci.onu"
 assert src.count("(") == src.count(")"), "unbalanced parens in luci.onu"
-print("  [PASS] luci.onu FXS multiline regex regression test (13 fields + edge cases)")
+print("  [PASS] luci.onu FXS & DXS fallback multiline regex regression test (13+6 fields + edge cases)")

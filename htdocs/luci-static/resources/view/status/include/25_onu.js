@@ -12,17 +12,29 @@ function prop(obj, key, def) {
 	return (obj && obj[key] != null) ? obj[key] : def;
 }
 
+function toFiniteNum(v) {
+	if (typeof v === 'number')
+		return Number.isFinite(v) ? v : null;
+	if (typeof v === 'string') {
+		if (v.trim() === '')
+			return null;
+		var n = Number(v);
+		return Number.isFinite(n) ? n : null;
+	}
+	return null;
+}
+
 function normBiasMa(v) {
-	if (v == null || isNaN(v))
+	var n = toFiniteNum(v);
+	if (n == null)
 		return null;
-	var n = Number(v);
 	return (n > 500) ? (n / 1000) : n;
 }
 
 function fmtRate(kbps) {
-	if (kbps == null || isNaN(kbps))
+	var n = toFiniteNum(kbps);
+	if (n == null)
 		return '—';
-	var n = Number(kbps);
 	return (n >= 1000) ? ((n / 1000).toFixed(2) + ' Mbps') : (Math.round(n) + ' kbps');
 }
 
@@ -50,12 +62,14 @@ function progressbar(used, total) {
 function fmtOptics(o) {
 	if (!o)
 		return '—';
-	var rx = (o.rx != null) ? Number(o.rx).toFixed(2) + ' dBm' : 'No Signal';
-	var tx = (o.tx != null) ? Number(o.tx).toFixed(2) + ' dBm' : 'Off';
+	var rxn = toFiniteNum(o.rx), txn = toFiniteNum(o.tx);
+	var rx = (rxn != null) ? rxn.toFixed(2) + ' dBm' : 'No Signal';
+	var tx = (txn != null) ? txn.toFixed(2) + ' dBm' : 'Off';
 	var b = normBiasMa(o.b);
 	var bStr = (b != null) ? b.toFixed(2) + ' mA' : '—';
-	var t = (o.t != null) ? Number(o.t).toFixed(1) + ' °C' : '—';
-	var soc = (o.soc != null) ? Number(o.soc).toFixed(1) + ' °C' : '—';
+	var tn = toFiniteNum(o.t), socn = toFiniteNum(o.soc);
+	var t = (tn != null) ? tn.toFixed(1) + ' °C' : '—';
+	var soc = (socn != null) ? socn.toFixed(1) + ' °C' : '—';
 	return 'RX ' + rx + ' / TX ' + tx + '  •  Bias ' + bStr + '  •  Mod ' + t + ' / SoC ' + soc;
 }
 
@@ -88,10 +102,12 @@ function fmtStatusCell(st, m, t) {
 function fmtSfpDdm(d, st) {
 	if (!prop(d, 'ok', 0))
 		return '';
-	var rx = (d.rx != null) ? Number(d.rx).toFixed(2) + ' dBm' : '—';
-	var tx = (d.tx != null) ? Number(d.tx).toFixed(2) + ' dBm' : '—';
-	var b = (d.b != null) ? Number(d.b).toFixed(2) + ' mA' : '—';
-	var t = (d.t != null) ? Number(d.t).toFixed(1) + ' °C' : '—';
+	var rxn = toFiniteNum(d.rx), txn = toFiniteNum(d.tx);
+	var bn = toFiniteNum(d.b), tn = toFiniteNum(d.t);
+	var rx = (rxn != null) ? rxn.toFixed(2) + ' dBm' : '—';
+	var tx = (txn != null) ? txn.toFixed(2) + ' dBm' : '—';
+	var b = (bn != null) ? bn.toFixed(2) + ' mA' : '—';
+	var t = (tn != null) ? tn.toFixed(1) + ' °C' : '—';
 	return '  RX ' + rx + ' / TX ' + tx + '  •  ' + b + '  •  ' + t + '  •  ' + fmtRate(at(st, 4, 0)) + ' / ' + fmtRate(at(st, 5, 0));
 }
 
@@ -107,14 +123,18 @@ function fmtSfpRow(p) {
 }
 
 function uwToDbm(uw) {
-	if (uw == null || isNaN(uw) || Number(uw) <= 0)
+	var n = toFiniteNum(uw);
+	if (n == null || n <= 0)
 		return '—';
-	return (10 * Math.log(Number(uw) / 1000) / Math.LN10).toFixed(2) + ' dBm';
+	return (10 * Math.log(n / 1000) / Math.LN10).toFixed(2) + ' dBm';
 }
 
 function isNativeDdmUninit(d) {
-	return !!(d && Number(d.temp_mc) === 0 && Number(d.vcc_mv) === 0 &&
-		Number(d.rx_uw) === 0 && Number(d.tx_uw) === 0 && Number(d.bias_ma) === 0);
+	if (!d)
+		return false;
+	return toFiniteNum(d.temp_mc) === 0 && toFiniteNum(d.vcc_mv) === 0 &&
+		toFiniteNum(d.rx_uw) === 0 && toFiniteNum(d.tx_uw) === 0 &&
+		toFiniteNum(d.bias_ma) === 0;
 }
 
 function fmtNativeOptics(d) {
@@ -125,9 +145,12 @@ function fmtNativeOptics(d) {
 			badge('DDM Uninit', 'warning'),
 			'  Uninitialized (check hg323dac-bosa / init_from_bin)'
 		]);
-	var t = (d.temp_mc != null) ? (Number(d.temp_mc) / 1000).toFixed(1) + ' °C' : '—';
-	var v = (d.vcc_mv != null) ? (Number(d.vcc_mv) / 1000).toFixed(2) + ' V' : '—';
-	var b = (d.bias_ma != null) ? Number(d.bias_ma).toFixed(1) + ' mA' : '—';
+	var tn = toFiniteNum(d.temp_mc);
+	var vn = toFiniteNum(d.vcc_mv);
+	var bn = toFiniteNum(d.bias_ma);
+	var t = (tn != null) ? (tn / 1000).toFixed(1) + ' °C' : '—';
+	var v = (vn != null) ? (vn / 1000).toFixed(2) + ' V' : '—';
+	var b = (bn != null) ? bn.toFixed(1) + ' mA' : '—';
 	return 'RX ' + uwToDbm(d.rx_uw) + ' / TX ' + uwToDbm(d.tx_uw) + '  •  ' + b + '  •  ' + v + '  •  ' + t;
 }
 
