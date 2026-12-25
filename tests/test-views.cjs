@@ -205,7 +205,140 @@ const rpcMock = (spec) => {
 	const menu = JSON.parse(fs.readFileSync(path.join(root, 'root/usr/share/luci/menu.d/luci-app-onu.json'), 'utf8'));
 	assert.strictEqual(menu['admin/status/onu'].title, 'PON / ONU');
 
-	console.log('  [PASS] LuCI dashboard, config & 25_onu overview views rendered cleanly (SFP + native + FXS + PON-only)');
+	// Adversarial DDM / ONU status edge cases (25_onu.js + dashboard.js)
+	const incPath = path.join(root, 'htdocs/luci-static/resources/view/status/include/25_onu.js');
+	const dashPath = path.join(root, 'htdocs/luci-static/resources/view/status/onu/dashboard.js');
+
+	async function renderNativePair(ddm, opts) {
+		const o = opts || {};
+		const st = {
+			backend: 'native',
+			online: true,
+			native: {
+				mode: 'epon',
+				laser: o.laser != null ? o.laser : '0',
+				oamd_running: o.oamd_running != null ? o.oamd_running : true,
+				ddm,
+				pon0: { operstate: 'up', rx_bytes: 0, tx_bytes: 0, rx_packets: 0, tx_packets: 0 },
+				wan: null,
+				sys: null,
+				debugfs: { status: '', epon_status: o.epon_status || '', laser: o.laser != null ? o.laser : '0', mode: 'epon', serdes: '' },
+				fxs: null
+			}
+		};
+		const incMod = loadLuciModule(incPath, () => st);
+		const dashMod = loadLuciModule(dashPath, () => st);
+		return {
+			inc: JSON.stringify(incMod.mod.render(await incMod.mod.load())),
+			dash: JSON.stringify(dashMod.mod.render(await dashMod.mod.load()))
+		};
+	}
+
+	// 1. Cold-boot uninitialized DDM (all zeros, numeric or numeric-string)
+	for (const ddm of [
+		{ hwmon: 'hwmon0', name: 'gn25l95', temp_mc: 0, vcc_mv: 0, rx_uw: 0, tx_uw: 0, bias_ma: 0 },
+		{ hwmon: 'hwmon0', name: 'gn25l95', temp_mc: '0', vcc_mv: '0', rx_uw: '0', tx_uw: '0', bias_ma: '0' }
+	]) {
+		const res = await renderNativePair(ddm);
+		assert(res.inc.includes('DDM Uninit') && res.inc.includes('Uninitialized'), '25_onu all-zero DDM must show DDM Uninit');
+		assert(res.dash.includes('DDM Uninit') && res.dash.includes('DDM UNINIT') && res.dash.includes('Uninitialized'), 'dashboard all-zero DDM must show DDM Uninit');
+		assert(!res.dash.includes('RX LOS'), 'all-zero DDM must not trigger RX LOS');
+		assert(!res.inc.includes('NaN') && !res.dash.includes('NaN dBm'), 'all-zero DDM must not render NaN');
+	}
+
+	// 2. Partial zeros (temp/vcc populated, rx_uw=0) -> real RX LOS / No Signal, NOT DDM Uninit
+	for (const ddm of [
+		{ hwmon: 'hwmon0', name: 'gn25l95', temp_mc: 27000, vcc_mv: 3300, rx_uw: 0, tx_uw: 0, bias_ma: 0 },
+		{ hwmon: 'hwmon0', name: 'gn25l95', temp_mc: 27000, vcc_mv: 3300, rx_uw: 0 }
+	]) {
+		const res = await renderNativePair(ddm);
+		assert(!res.inc.includes('DDM Uninit') && !res.inc.includes('Uninitialized'), '25_onu partial-zero DDM must NOT show DDM Uninit');
+		assert(res.inc.includes('27.0 °C') && res.inc.includes('3.30 V') && res.inc.includes('RX —'), '25_onu partial-zero DDM must show live temp/vcc and RX —');
+		assert(!res.dash.includes('DDM Uninit') && !res.dash.includes('DDM UNINIT') && !res.dash.includes('Uninitialized'), 'dashboard partial-zero DDM must NOT show DDM Uninit');
+		assert(res.dash.includes('RX LOS') && res.dash.includes('No Signal') && res.dash.includes('NO SIGNAL'), 'dashboard partial-zero DDM must show RX LOS / No Signal');
+	}
+
+	// 3. Low-signal live FTTH (rx_uw=4 / -23.98 dBm, tx_uw=1745 / +2.42 dBm, bias_ma=11 [curr1_input])
+	{
+		const res = await renderNativePair(
+			{ hwmon: 'hwmon0', name: 'gn25l95', temp_mc: 32500, vcc_mv: 3290, rx_uw: 4, tx_uw: 1745, bias_ma: 11 },
+			{ laser: '1', epon_status: 'signal_detect 1\nrx_sync 1\noam_up 1\nllid 0 valid 1 llid 0x002b flows 1\n' }
+		);
+		assert(res.inc.includes('RX -23.98 dBm / TX 2.42 dBm') && res.inc.includes('11.0 mA') && res.inc.includes('3.29 V') && res.inc.includes('32.5 °C'),
+			'25_onu low-signal live FTTH must format dBm/bias/vcc/temp accurately');
+		assert(res.inc.includes('LASER ON') && !res.inc.includes('DDM Uninit'), '25_onu low-signal live FTTH must show LASER ON without DDM Uninit');
+		assert(res.dash.includes('-23.98 dBm') && res.dash.includes('2.42 dBm') && res.dash.includes('11.0 mA'),
+			'dashboard low-signal live FTTH must format dBm and bias accurately');
+		assert(res.dash.includes('DDM OK') && res.dash.includes('RX OK') && res.dash.includes('LASER ON'),
+			'dashboard low-signal live FTTH must show DDM OK / RX OK / LASER ON');
+		assert(!res.dash.includes('RX LOS') && !res.dash.includes('DDM Uninit'), 'low-signal live FTTH must not raise false RX LOS / DDM Uninit');
+	}
+
+	// 4. Parked laser OFF (tx_uw=0, bias_ma=0, rx_uw=4, temp_mc=28070) -> clean RX without false fault
+	{
+		const res = await renderNativePair(
+			{ hwmon: 'hwmon0', name: 'gn25l95', temp_mc: 28070, vcc_mv: 3300, rx_uw: 4, tx_uw: 0, bias_ma: 0 },
+			{ laser: '0', epon_status: 'signal_detect 1\nrx_sync 1\n' }
+		);
+		assert(res.inc.includes('LASER OFF') && res.inc.includes('RX -23.98 dBm / TX —') && res.inc.includes('0.0 mA') && res.inc.includes('28.1 °C'),
+			'25_onu parked laser OFF must show RX cleanly with TX — and 0.0 mA');
+		assert(!res.inc.includes('DDM Uninit') && !res.inc.includes('NaN'), '25_onu parked laser OFF must not show DDM Uninit or NaN');
+		assert(res.dash.includes('LASER OFF') && res.dash.includes('-23.98 dBm') && res.dash.includes('DDM OK') && res.dash.includes('RX OK') && res.dash.includes('28.07 °C'),
+			'dashboard parked laser OFF must show RX cleanly and DDM OK / RX OK');
+		assert(!res.dash.includes('RX LOS') && !res.dash.includes('DDM Uninit') && !res.dash.includes('TX Fault') && !res.dash.includes('NaN'),
+			'dashboard parked laser OFF must not trigger false faults or NaN');
+	}
+
+	// 5. Null / missing / empty-string / NaN / bad-string / Infinity / negative fields
+	const badDdmCases = [
+		['null ddm', null],
+		['empty obj', {}],
+		['all null fields', { temp_mc: null, vcc_mv: null, rx_uw: null, tx_uw: null, bias_ma: null }],
+		['all empty strings', { temp_mc: '', vcc_mv: '', rx_uw: '', tx_uw: '', bias_ma: '' }],
+		['all NaN fields', { temp_mc: NaN, vcc_mv: NaN, rx_uw: NaN, tx_uw: NaN, bias_ma: NaN }],
+		['bad string fields', { temp_mc: 'bad', vcc_mv: 'oops', rx_uw: 'abc', tx_uw: 'xyz', bias_ma: 'nan' }],
+		['Infinity fields', { temp_mc: Infinity, vcc_mv: -Infinity, rx_uw: Infinity, tx_uw: Infinity, bias_ma: Infinity }],
+		['negative fields', { temp_mc: -5000, vcc_mv: -100, rx_uw: -5, tx_uw: -10, bias_ma: -2 }],
+		['partial null + zeros', { temp_mc: 0, vcc_mv: 0, rx_uw: 0, tx_uw: 0, bias_ma: null }]
+	];
+	for (const [label, ddm] of badDdmCases) {
+		const res = await renderNativePair(ddm);
+		assert(!res.inc.includes('NaN') && !res.inc.includes('Infinity'), `25_onu (${label}) must never render NaN or Infinity`);
+		assert(!res.dash.includes('NaN dBm'), `dashboard (${label}) must never render NaN dBm`);
+		if (label === 'all null fields' || label === 'all empty strings' || label === 'empty obj' || label === 'partial null + zeros')
+			assert(!res.inc.includes('DDM Uninit'), `25_onu (${label}) must not falsely report DDM Uninit`);
+		if (label === 'negative fields') {
+			assert(res.inc.includes('RX — / TX —') && res.inc.includes('-5.0 °C'), '25_onu negative rx/tx must render — while keeping negative temp');
+			assert(res.dash.includes('RX LOS') && res.dash.includes('-5.00 °C'), 'dashboard negative rx/tx must show RX LOS while keeping negative temp');
+		}
+		if (label === 'null ddm') {
+			assert(res.inc.includes('Optical DDM (gn25l95)') && res.dash.includes('DDM N/A'), 'null ddm must degrade gracefully');
+		}
+	}
+
+	// 6. SFP mode adversarial optics fields in 25_onu.js (must never render NaN or Infinity)
+	const badSfpStatus = {
+		online: true,
+		onu_ip: '192.168.0.1',
+		meta: { fw: 'test' },
+		telem: {
+			sys: { sl: [0, 0, 0], mem: [1000, 500] },
+			opt: { rx: NaN, tx: 'bad', b: '', t: Infinity, soc: null },
+			epon: { f: [0], ll: [0], s: ['down', '', '', ''] },
+			sw: { uni: [0, 0, 0, 0, 0, 'bad', Infinity] },
+			clk: [0]
+		},
+		sfp: [
+			{ name: 'sfp2', present: 1, carrier: 1, state: 'up', speed: 1000, duplex: 'full', st: [0, 0, 0, 0, 'bad', Infinity], id: { vendor: 'Test', part: 'MOD' }, ddm: { ok: 1, rx: 'bad', tx: NaN, b: Infinity, v: 3.3, t: '' } }
+		]
+	};
+	const badSfpInc = loadLuciModule(incPath, () => badSfpStatus);
+	const badSfpJson = JSON.stringify(badSfpInc.mod.render(await badSfpInc.mod.load()));
+	assert(!badSfpJson.includes('NaN') && !badSfpJson.includes('Infinity'), '25_onu SFP mode must never render NaN or Infinity');
+	assert(badSfpJson.includes('RX No Signal / TX Off') && badSfpJson.includes('Bias —'), '25_onu SFP mode must degrade bad opt values cleanly');
+	assert(badSfpJson.includes('RX — / TX —'), '25_onu SFP cage row must degrade bad ddm values cleanly');
+
+	console.log('  [PASS] LuCI dashboard, config & 25_onu overview views rendered cleanly (SFP + native + FXS + PON-only + DDM edge cases)');
 })().catch((e) => {
 	console.error(e);
 	process.exit(1);
