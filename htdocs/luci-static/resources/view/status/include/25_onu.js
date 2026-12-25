@@ -112,9 +112,19 @@ function uwToDbm(uw) {
 	return (10 * Math.log(Number(uw) / 1000) / Math.LN10).toFixed(2) + ' dBm';
 }
 
+function isNativeDdmUninit(d) {
+	return !!(d && Number(d.temp_mc) === 0 && Number(d.vcc_mv) === 0 &&
+		Number(d.rx_uw) === 0 && Number(d.tx_uw) === 0 && Number(d.bias_ma) === 0);
+}
+
 function fmtNativeOptics(d) {
 	if (!d)
 		return '—';
+	if (isNativeDdmUninit(d))
+		return E('span', { title: 'Check hg323dac-bosa / init_from_bin' }, [
+			badge('DDM Uninit', 'warning'),
+			'  Uninitialized (check hg323dac-bosa / init_from_bin)'
+		]);
 	var t = (d.temp_mc != null) ? (Number(d.temp_mc) / 1000).toFixed(1) + ' °C' : '—';
 	var v = (d.vcc_mv != null) ? (Number(d.vcc_mv) / 1000).toFixed(2) + ' V' : '—';
 	var b = (d.bias_ma != null) ? Number(d.bias_ma).toFixed(1) + ' mA' : '—';
