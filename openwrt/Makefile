@@ -36,7 +36,6 @@ define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) -std=c11 -O2 -flto=auto -ftree-vectorize -Wall -Wextra -Werror \
 		-ffunction-sections -fdata-sections \
 		$(PKG_BUILD_DIR)/main.c \
-		$(PKG_BUILD_DIR)/ring.c \
 		$(PKG_BUILD_DIR)/proto.c \
 		$(PKG_BUILD_DIR)/ipc.c \
 		$(PKG_BUILD_DIR)/sfp.c \
