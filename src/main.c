@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <syslog.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop;
@@ -29,12 +30,12 @@ static void cfg_defaults(struct onud_cfg *c)
 	snprintf(c->onu_ip, sizeof(c->onu_ip), "192.168.0.1");
 	c->onu_port = 4178U;
 	snprintf(c->state_dir, sizeof(c->state_dir), "/var/run/onu");
-	c->history_cap = ONUD_DEF_HISTORY;
 	c->offline_ms = 10000U;
 	c->time_push_s = 300U;
 	snprintf(c->sfp_ifaces, sizeof(c->sfp_ifaces), "sfp1 sfp2");
 	c->sfp_poll_s = 2U;
 	c->strict_ip = true;
+	c->verbose_log = true;
 }
 
 static void load_token_file(struct onud_cfg *c, const char *path)
@@ -88,14 +89,16 @@ static void apply_opt(struct onud_cfg *c, int opt, const char *arg)
 		snprintf(c->token, sizeof(c->token), "%s", arg);
 	else if (opt == 'T')
 		load_token_file(c, arg);
-	else if (opt == 'H')
-		c->history_cap = (uint32_t)strtoul(arg, NULL, 10);
 	else if (opt == 's')
 		snprintf(c->state_dir, sizeof(c->state_dir), "%s", arg);
 	else if (opt == 'O')
 		c->offline_ms = (uint32_t)strtoul(arg, NULL, 10) * 1000U;
 	else if (opt == 'S')
 		c->time_push_s = (uint32_t)strtoul(arg, NULL, 10);
+	else if (opt == 'v')
+		c->verbose_log = true;
+	else if (opt == 'q')
+		c->verbose_log = false;
 	else
 		apply_opt_sfp(c, opt, arg);
 }
@@ -209,6 +212,18 @@ static bool is_online_at(const struct onud_state *s, uint64_t ts_ms)
 	return (ts_ms - s->st.last_rx_mono_ms) <= s->cfg.offline_ms;
 }
 
+static void flush_state_if_needed(struct onud_state *s, bool was_online, bool is_online,
+				  uint64_t now_ms)
+{
+	bool went_offline = was_online && !is_online;
+
+	if (!s->state_dirty && !went_offline)
+		return;
+	if (went_offline)
+		syslog(LOG_WARNING, "ONU offline (no telemetry for %ums)", s->cfg.offline_ms);
+	(void)ipc_write_state_file(s, now_ms);
+}
+
 static void maintenance_tick(struct onud_state *s, uint64_t now_ms)
 {
 	bool was_online = is_online_at(s, s->last_state_write_ms);
@@ -221,8 +236,7 @@ static void maintenance_tick(struct onud_state *s, uint64_t now_ms)
 	if (s->sfp_count > 0 && s->cfg.sfp_poll_s > 0 &&
 	    now_ms >= s->st.last_sfp_mono_ms + (uint64_t)s->cfg.sfp_poll_s * 1000ULL)
 		sfp_poll_all(s, now_ms);
-	if (s->state_dirty || (was_online && !is_online))
-		(void)ipc_write_state_file(s, now_ms);
+	flush_state_if_needed(s, was_online, is_online, now_ms);
 }
 
 static void run_loop(struct onud_state *s)
@@ -254,35 +268,57 @@ static void run_loop(struct onud_state *s)
 	}
 }
 
+static int parse_args(int argc, char **argv, struct onud_cfg *cfg, const char **client_sock)
+{
+	int opt;
+
+	while ((opt = getopt(argc, argv, "l:p:o:P:t:T:s:O:S:I:F:R:avqC:")) != -1) {
+		if (opt == 'C')
+			*client_sock = optarg;
+		else if (opt == '?')
+			return -1;
+		else
+			apply_opt(cfg, opt, optarg);
+	}
+	return 0;
+}
+
+static bool daemon_init(struct onud_state *s)
+{
+	snprintf(s->cfg.sock_path, sizeof(s->cfg.sock_path), "%s/onud.sock", s->cfg.state_dir);
+	snprintf(s->cfg.state_path, sizeof(s->cfg.state_path), "%s/state.json", s->cfg.state_dir);
+	snprintf(s->cfg.state_tmp, sizeof(s->cfg.state_tmp), "%s/.state.tmp", s->cfg.state_dir);
+
+	if (sfp_init(s) && init_udp_socket(s) && ipc_init(s))
+		return true;
+	syslog(LOG_ERR, "initialization failed (listen=%s:%u state_dir=%s)",
+	       s->cfg.listen_addr, s->cfg.listen_port, s->cfg.state_dir);
+	return false;
+}
+
 int main(int argc, char **argv)
 {
 	static struct onud_state st;
 	const char *client_sock = NULL;
-	int opt;
 
 	cfg_defaults(&st.cfg);
 	st.udp_fd = -1;
 	st.unix_fd = -1;
 	st.ioctl_fd = -1;
-	while ((opt = getopt(argc, argv, "l:p:o:P:t:T:H:s:O:S:I:F:R:aC:")) != -1) {
-		if (opt == 'C')
-			client_sock = optarg;
-		else
-			apply_opt(&st.cfg, opt, optarg);
-	}
+	if (parse_args(argc, argv, &st.cfg, &client_sock) != 0)
+		return 2;
 	if (client_sock)
 		return ipc_client_run(client_sock, optind < argc ? argv[optind] : "status");
 
-	snprintf(st.cfg.sock_path, sizeof(st.cfg.sock_path), "%s/onud.sock", st.cfg.state_dir);
-	snprintf(st.cfg.state_path, sizeof(st.cfg.state_path), "%s/state.json", st.cfg.state_dir);
-	snprintf(st.cfg.state_tmp, sizeof(st.cfg.state_tmp), "%s/.state.tmp", st.cfg.state_dir);
+	openlog("onud", LOG_PID, LOG_DAEMON);
+	setlogmask(LOG_UPTO(st.cfg.verbose_log ? LOG_DEBUG : LOG_WARNING));
 
-	if (!ring_init(&st, st.cfg.history_cap) || !sfp_init(&st) || !init_udp_socket(&st) || !ipc_init(&st)) {
+	if (!daemon_init(&st)) {
 		ipc_close(&st);
 		if (st.udp_fd >= 0)
 			close(st.udp_fd);
 		sfp_free(&st);
-		ring_free(&st);
+		closelog();
 		return 1;
 	}
 	signal(SIGPIPE, SIG_IGN);
@@ -290,14 +326,18 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_sig);
 	st.st.start_mono_ms = onud_mono_ms();
 	st.st.last_push_mono_ms = st.st.start_mono_ms;
+	syslog(LOG_INFO, "started listen=%s:%u onu=%s:%u sfp=%s verbose=%d",
+	       st.cfg.listen_addr, st.cfg.listen_port, st.cfg.onu_ip, st.cfg.onu_port,
+	       st.cfg.sfp_ifaces, st.cfg.verbose_log ? 1 : 0);
 	sfp_poll_all(&st, st.st.start_mono_ms);
 	(void)ipc_write_state_file(&st, st.st.start_mono_ms);
 
 	run_loop(&st);
 
+	syslog(LOG_INFO, "stopping");
 	ipc_close(&st);
 	close(st.udp_fd);
 	sfp_free(&st);
-	ring_free(&st);
+	closelog();
 	return 0;
 }

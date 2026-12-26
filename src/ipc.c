@@ -10,7 +10,171 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <syslog.h>
+#include <time.h>
 #include <unistd.h>
+
+struct jbuf {
+	char *buf;
+	size_t cap;
+	size_t len;
+};
+
+#define JB_LIT(b, s) jb_raw((b), (s), sizeof(s) - 1)
+
+uint64_t onud_mono_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+int64_t onud_wall_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+		return 0;
+	return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void store_slot(struct pkt_slot *slot, const char *json, size_t len, uint64_t wall_ms)
+{
+	if (len >= sizeof(slot->json))
+		len = sizeof(slot->json) - 1;
+	memcpy(slot->json, json, len);
+	slot->json[len] = '\0';
+	slot->len = (uint16_t)len;
+	slot->rx_wall_ms = wall_ms;
+}
+
+void ipc_set_telem(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms)
+{
+	store_slot(&s->latest_telem, json, len, wall_ms);
+	s->has_telem = true;
+}
+
+void ipc_set_meta(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms)
+{
+	store_slot(&s->latest_meta, json, len, wall_ms);
+}
+
+void ipc_set_ack(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms)
+{
+	store_slot(&s->latest_ack, json, len, wall_ms);
+}
+
+static void jb_ch(struct jbuf *b, char c)
+{
+	if (b->len + 1 < b->cap) {
+		b->buf[b->len++] = c;
+		b->buf[b->len] = '\0';
+	}
+}
+
+static void jb_raw(struct jbuf *b, const char *s, size_t n)
+{
+	if (b->len + n >= b->cap)
+		return;
+	memcpy(b->buf + b->len, s, n);
+	b->len += n;
+	b->buf[b->len] = '\0';
+}
+
+static void jb_u64(struct jbuf *b, uint64_t v)
+{
+	char tmp[24];
+	size_t n = 0;
+
+	do {
+		tmp[n++] = (char)('0' + (v % 10ULL));
+		v /= 10ULL;
+	} while (v > 0);
+	if (b->len + n >= b->cap)
+		return;
+	while (n > 0)
+		b->buf[b->len++] = tmp[--n];
+	b->buf[b->len] = '\0';
+}
+
+static void jb_i64(struct jbuf *b, int64_t v)
+{
+	uint64_t u;
+
+	if (v < 0) {
+		jb_ch(b, '-');
+		u = (uint64_t)(-(v + 1)) + 1ULL;
+	} else {
+		u = (uint64_t)v;
+	}
+	jb_u64(b, u);
+}
+
+static void fmt_daemon_stats(struct jbuf *b, const struct onud_stats *st, uint64_t up_s)
+{
+	JB_LIT(b, "\"daemon\":{\"up_s\":"); jb_u64(b, up_s);
+	JB_LIT(b, ",\"rx_telem\":"); jb_u64(b, st->rx_telem);
+	JB_LIT(b, ",\"rx_meta\":"); jb_u64(b, st->rx_meta);
+	JB_LIT(b, ",\"rx_ack\":"); jb_u64(b, st->rx_ack);
+	JB_LIT(b, ",\"rx_time_req\":"); jb_u64(b, st->rx_time_req);
+	JB_LIT(b, ",\"rx_bad_src\":"); jb_u64(b, st->rx_bad_src);
+	JB_LIT(b, ",\"rx_bad_pkt\":"); jb_u64(b, st->rx_bad_pkt);
+	JB_LIT(b, ",\"tx_time_rsp\":"); jb_u64(b, st->tx_time_rsp);
+	JB_LIT(b, ",\"tx_time_set\":"); jb_u64(b, st->tx_time_set);
+	JB_LIT(b, ",\"tx_cmd\":"); jb_u64(b, st->tx_cmd);
+	JB_LIT(b, ",\"tx_err\":"); jb_u64(b, st->tx_err);
+	JB_LIT(b, ",\"reboots\":"); jb_u64(b, st->reboots_seen);
+	jb_ch(b, '}');
+}
+
+static void fmt_opt_slot(struct jbuf *b, const struct pkt_slot *slot, bool valid)
+{
+	if (valid && slot && slot->len > 0)
+		jb_raw(b, slot->json, slot->len);
+	else
+		JB_LIT(b, "null");
+}
+
+size_t ipc_format_state_json(const struct onud_state *s, uint64_t now_ms, char *buf, size_t cap)
+{
+	struct jbuf b = { buf, cap, 0 };
+	uint64_t age_ms = 0, up_s = 0;
+	bool online = false;
+
+	if (!buf || cap < 64)
+		return 0;
+	buf[0] = '\0';
+	if (s->st.last_rx_mono_ms > 0 && now_ms >= s->st.last_rx_mono_ms) {
+		age_ms = now_ms - s->st.last_rx_mono_ms;
+		online = age_ms <= s->cfg.offline_ms;
+	}
+	if (now_ms >= s->st.start_mono_ms)
+		up_s = (now_ms - s->st.start_mono_ms) / 1000ULL;
+
+	JB_LIT(&b, "{\"online\":");
+	jb_raw(&b, online ? "true" : "false", online ? 4 : 5);
+	JB_LIT(&b, ",\"age_ms\":"); jb_u64(&b, age_ms);
+	JB_LIT(&b, ",\"now_ms\":"); jb_i64(&b, onud_wall_ms());
+	JB_LIT(&b, ",\"last_rx_ms\":"); jb_u64(&b, s->st.last_rx_wall_ms);
+	JB_LIT(&b, ",\"onu_ip\":\""); jb_raw(&b, s->cfg.onu_ip, strlen(s->cfg.onu_ip));
+	JB_LIT(&b, "\",\"onu_port\":"); jb_u64(&b, s->peer_seen ? s->peer_port : s->cfg.onu_port);
+	JB_LIT(&b, ",\"listen_port\":"); jb_u64(&b, s->cfg.listen_port);
+	jb_ch(&b, ',');
+	fmt_daemon_stats(&b, &s->st, up_s);
+	JB_LIT(&b, ",\"meta\":");
+	fmt_opt_slot(&b, &s->latest_meta, true);
+	JB_LIT(&b, ",\"telem\":");
+	fmt_opt_slot(&b, &s->latest_telem, s->has_telem);
+	JB_LIT(&b, ",\"last_ack\":");
+	fmt_opt_slot(&b, &s->latest_ack, true);
+	JB_LIT(&b, ",\"sfp_poll_s\":"); jb_u64(&b, s->cfg.sfp_poll_s);
+	JB_LIT(&b, ",\"sfp\":");
+	b.len += sfp_format_json(s, b.buf + b.len, b.cap - b.len);
+	JB_LIT(&b, "}\n");
+	return b.len;
+}
 
 static void set_nonblock_cloexec(int fd)
 {
@@ -89,7 +253,7 @@ void ipc_close(struct onud_state *s)
 bool ipc_write_state_file(struct onud_state *s, uint64_t now_ms)
 {
 	static char buf[ONUD_STATE_CAP];
-	size_t n = ring_format_state_json(s, now_ms, buf, sizeof(buf));
+	size_t n = ipc_format_state_json(s, now_ms, buf, sizeof(buf));
 	int fd;
 
 	if (n == 0)
@@ -139,26 +303,6 @@ static void reply_and_close(struct ipc_client *c, const char *buf, size_t len)
 	client_reset(c);
 }
 
-static void dispatch_history(struct onud_state *s, struct ipc_client *c,
-			     const char *arg, bool json_wrap)
-{
-	uint32_t limit = arg && *arg ? (uint32_t)strtoul(arg, NULL, 10) : s->hist_cap;
-	size_t cap = (size_t)s->hist_cap * (ONUD_MAX_PKT + 4) + 64;
-	char *buf;
-	size_t n;
-
-	if (cap > 4U * 1024U * 1024U)
-		cap = 4U * 1024U * 1024U;
-	buf = malloc(cap);
-	if (!buf) {
-		reply_and_close(c, "{\"error\":\"oom\"}\n", 16);
-		return;
-	}
-	n = ring_format_history(s, limit, json_wrap, buf, cap);
-	reply_and_close(c, buf, n);
-	free(buf);
-}
-
 static void dispatch_cmd_req(struct onud_state *s, struct ipc_client *c,
 			     const char *json, uint64_t now_ms)
 {
@@ -166,10 +310,12 @@ static void dispatch_cmd_req(struct onud_state *s, struct ipc_client *c,
 	int n;
 
 	if (!proto_send_cmd_json(s, json, id, sizeof(id), err, sizeof(err))) {
+		syslog(LOG_WARNING, "cmd rejected: %s", err);
 		n = snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err);
 		reply_and_close(c, resp, (size_t)n);
 		return;
 	}
+	syslog(LOG_INFO, "cmd dispatched id=%s", id);
 	snprintf(c->wait_id, sizeof(c->wait_id), "%s", id);
 	c->waiting_ack = true;
 	c->deadline_ms = now_ms + ONUD_CMD_WAIT_MS;
@@ -183,12 +329,8 @@ static void dispatch_line(struct onud_state *s, struct ipc_client *c, uint64_t n
 	if (nl)
 		*nl = '\0';
 	if (strcmp(c->req, "status") == 0) {
-		size_t n = ring_format_state_json(s, now_ms, buf, sizeof(buf));
+		size_t n = ipc_format_state_json(s, now_ms, buf, sizeof(buf));
 		reply_and_close(c, buf, n);
-	} else if (strncmp(c->req, "history", 7) == 0) {
-		dispatch_history(s, c, c->req[7] == ' ' ? c->req + 8 : "", true);
-	} else if (strncmp(c->req, "export", 6) == 0) {
-		dispatch_history(s, c, c->req[6] == ' ' ? c->req + 7 : "", false);
 	} else if (strcmp(c->req, "sync_time") == 0) {
 		proto_send_time_set(s, now_ms);
 		reply_and_close(c, "{\"ok\":true,\"msg\":\"time_set sent\"}\n", 35);
@@ -248,6 +390,7 @@ void ipc_expire_clients(struct onud_state *s, uint64_t now_ms)
 		if (c->fd < 0 || now_ms < c->deadline_ms)
 			continue;
 		if (c->waiting_ack) {
+			syslog(LOG_WARNING, "cmd ack timeout id=%s", c->wait_id);
 			n = snprintf(out, sizeof(out),
 				     "{\"ok\":true,\"id\":\"%s\",\"ack\":null,\"msg\":\"sent (ack timeout)\"}\n",
 				     c->wait_id);

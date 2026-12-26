@@ -8,9 +8,6 @@
 #include <stdint.h>
 
 #define ONUD_MAX_PKT        1600
-#define ONUD_MAX_HISTORY    1800
-#define ONUD_DEF_HISTORY    300
-#define ONUD_ACK_RING       32
 #define ONUD_MAX_CLIENTS    8
 #define ONUD_MAX_SFP        4
 #define ONUD_CMD_WAIT_MS    1800ULL
@@ -31,29 +28,17 @@ struct onud_cfg {
 	char state_tmp[ONUD_PATH_MAX];
 	char sfp_ifaces[ONUD_STR_MED];
 	char sys_root[ONUD_DIR_MAX];
-	uint32_t history_cap;
 	uint32_t offline_ms;
 	uint32_t time_push_s;
 	uint32_t sfp_poll_s;
 	bool strict_ip;
+	bool verbose_log;
 };
 
 struct pkt_slot {
 	uint64_t rx_wall_ms;
 	uint16_t len;
 	char json[ONUD_MAX_PKT];
-};
-
-struct sfp_hist_entry {
-	uint64_t ts_s;
-	int32_t rx_mdbm;
-	int32_t tx_mdbm;
-	int32_t temp_mc;
-	int32_t bias_ua;
-	uint32_t rx_kbps;
-	uint32_t tx_kbps;
-	uint8_t rx_valid;
-	uint8_t tx_valid;
 };
 
 struct sfp_port {
@@ -134,11 +119,6 @@ struct sfp_port {
 	char main_state[24];
 	uint32_t sig_rate_kbd;
 	int moddef0;
-
-	struct sfp_hist_entry *hist;
-	uint32_t hist_cap;
-	uint32_t hist_head;
-	uint32_t hist_count;
 };
 
 struct onud_stats {
@@ -186,42 +166,21 @@ struct onud_state {
 	uint64_t last_state_write_ms;
 	uint32_t cmd_seq;
 
-	struct pkt_slot *hist;
-	uint32_t hist_cap;
-	uint32_t hist_head;
-	uint32_t hist_count;
-	uint32_t latest_telem_idx;
+	struct pkt_slot latest_telem;
 	bool has_telem;
-
-	struct pkt_slot acks[ONUD_ACK_RING];
-	uint32_t ack_head;
-	uint32_t ack_count;
-
 	struct pkt_slot latest_meta;
+	struct pkt_slot latest_ack;
 	struct ipc_client clients[ONUD_MAX_CLIENTS];
 
 	struct sfp_port sfps[ONUD_MAX_SFP];
 	uint32_t sfp_count;
 };
 
-/* ring.c */
-uint64_t onud_mono_ms(void);
-int64_t onud_wall_ms(void);
-bool ring_init(struct onud_state *s, uint32_t cap);
-void ring_free(struct onud_state *s);
-void ring_push_telem(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms);
-void ring_set_meta(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms);
-void ring_push_ack(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms);
-size_t ring_format_state_json(const struct onud_state *s, uint64_t now_ms, char *buf, size_t cap);
-size_t ring_format_history(const struct onud_state *s, uint32_t limit, bool json_wrap,
-			   char *buf, size_t cap);
-
 /* sfp.c */
 bool sfp_init(struct onud_state *s);
 void sfp_free(struct onud_state *s);
 void sfp_poll_all(struct onud_state *s, uint64_t now_ms);
 size_t sfp_format_json(const struct onud_state *s, char *buf, size_t cap);
-size_t sfp_format_history_json(const struct onud_state *s, uint32_t limit, char *buf, size_t cap);
 
 /* proto.c */
 bool proto_json_get_str(const char *json, size_t jlen, const char *key, char *out, size_t cap);
@@ -236,6 +195,12 @@ bool proto_send_cmd_json(struct onud_state *s, const char *req_json,
 			 char *id_out, size_t id_cap, char *err, size_t err_cap);
 
 /* ipc.c */
+uint64_t onud_mono_ms(void);
+int64_t onud_wall_ms(void);
+void ipc_set_telem(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms);
+void ipc_set_meta(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms);
+void ipc_set_ack(struct onud_state *s, const char *json, size_t len, uint64_t wall_ms);
+size_t ipc_format_state_json(const struct onud_state *s, uint64_t now_ms, char *buf, size_t cap);
 bool ipc_init(struct onud_state *s);
 void ipc_close(struct onud_state *s);
 bool ipc_write_state_file(struct onud_state *s, uint64_t now_ms);

@@ -190,10 +190,6 @@ static void add_sfp_iface(struct onud_state *s, const char *name)
 	trim_copy(p->operstate, sizeof(p->operstate), "unknown");
 	trim_copy(p->duplex, sizeof(p->duplex), "unknown");
 	trim_copy(p->connector, sizeof(p->connector), "Unknown");
-	p->hist_cap = s->hist_cap ? s->hist_cap : ONUD_DEF_HISTORY;
-	p->hist = calloc(p->hist_cap, sizeof(*p->hist));
-	if (!p->hist)
-		p->hist_cap = 0;
 	s->sfp_count++;
 }
 
@@ -230,12 +226,6 @@ bool sfp_init(struct onud_state *s)
 
 void sfp_free(struct onud_state *s)
 {
-	uint32_t i;
-
-	for (i = 0; i < s->sfp_count; i++) {
-		free(s->sfps[i].hist);
-		s->sfps[i].hist = NULL;
-	}
 	s->sfp_count = 0;
 	if (s->ioctl_fd >= 0) {
 		close(s->ioctl_fd);
@@ -246,12 +236,12 @@ void sfp_free(struct onud_state *s)
 static bool ethtool_read_range(int fd, const char *ifname, uint32_t off, uint32_t len, uint8_t *out)
 {
 	struct ifreq ifr;
-	struct {
+	union {
 		struct ethtool_eeprom hdr;
-		uint8_t data[128];
+		uint8_t raw[sizeof(struct ethtool_eeprom) + 128];
 	} req;
 
-	if (fd < 0 || len == 0 || len > sizeof(req.data))
+	if (fd < 0 || len == 0 || len > 128)
 		return false;
 	memset(&ifr, 0, sizeof(ifr));
 	memset(&req, 0, sizeof(req));
@@ -262,7 +252,7 @@ static bool ethtool_read_range(int fd, const char *ifname, uint32_t off, uint32_
 	ifr.ifr_data = (char *)&req.hdr;
 	if (ioctl(fd, SIOCETHTOOL, &ifr) != 0)
 		return false;
-	memcpy(out, req.data, len);
+	memcpy(out, req.raw + sizeof(req.hdr), len);
 	return true;
 }
 
@@ -529,31 +519,9 @@ static void poll_netdev_stats(const struct onud_state *s, struct sfp_port *p, ui
 	p->prev_stats_ok = true;
 }
 
-static void push_sfp_hist(struct sfp_port *p, uint64_t ts_s)
-{
-	struct sfp_hist_entry *e;
-
-	if (!p->hist || p->hist_cap == 0)
-		return;
-	e = &p->hist[p->hist_head];
-	e->ts_s = ts_s;
-	e->rx_mdbm = p->rx_mdbm;
-	e->tx_mdbm = p->tx_mdbm;
-	e->temp_mc = p->temp_mc;
-	e->bias_ua = p->bias_ua;
-	e->rx_kbps = p->rx_kbps;
-	e->tx_kbps = p->tx_kbps;
-	e->rx_valid = p->rx_valid ? 1U : 0U;
-	e->tx_valid = p->tx_valid ? 1U : 0U;
-	p->hist_head = (p->hist_head + 1U) % p->hist_cap;
-	if (p->hist_count < p->hist_cap)
-		p->hist_count++;
-}
-
 void sfp_poll_all(struct onud_state *s, uint64_t now_ms)
 {
 	uint32_t i;
-	uint64_t ts_s = (uint64_t)(onud_wall_ms() / 1000LL);
 
 	for (i = 0; i < s->sfp_count; i++) {
 		struct sfp_port *p = &s->sfps[i];
@@ -567,7 +535,6 @@ void sfp_poll_all(struct onud_state *s, uint64_t now_ms)
 			poll_eeprom_id(s, p);
 		if (!poll_eeprom_ddm(s, p))
 			poll_hwmon_ddm(s, p);
-		push_sfp_hist(p, ts_s);
 	}
 	s->st.last_sfp_mono_ms = now_ms;
 	if (s->sfp_count > 0)
@@ -741,56 +708,5 @@ size_t sfp_format_json(const struct onud_state *s, char *buf, size_t cap)
 		fmt_sfp_port(&b, &s->sfps[i]);
 	}
 	sj_ch(&b, ']');
-	return b.len;
-}
-
-static void fmt_sfp_hist_entry(struct sfp_jbuf *b, const struct sfp_hist_entry *e)
-{
-	sj_ch(b, '[');
-	sj_u64(b, e->ts_s); sj_ch(b, ',');
-	if (e->rx_valid) sj_fixed3(b, e->rx_mdbm); else SJ_LIT(b, "null");
-	sj_ch(b, ',');
-	if (e->tx_valid) sj_fixed3(b, e->tx_mdbm); else SJ_LIT(b, "null");
-	sj_ch(b, ',');
-	sj_fixed3(b, e->temp_mc); sj_ch(b, ',');
-	sj_fixed3(b, e->bias_ua); sj_ch(b, ',');
-	sj_u64(b, e->rx_kbps); sj_ch(b, ',');
-	sj_u64(b, e->tx_kbps);
-	sj_ch(b, ']');
-}
-
-static void fmt_sfp_hist_port(struct sfp_jbuf *b, const struct sfp_port *p, uint32_t limit)
-{
-	uint32_t cnt = (limit > 0 && limit < p->hist_count) ? limit : p->hist_count;
-	uint32_t start, i;
-
-	sj_str(b, p->name);
-	SJ_LIT(b, ":[");
-	if (p->hist && cnt > 0) {
-		start = (p->hist_head + p->hist_cap - cnt) % p->hist_cap;
-		for (i = 0; i < cnt && b->len + 72 < b->cap; i++) {
-			if (i > 0)
-				sj_ch(b, ',');
-			fmt_sfp_hist_entry(b, &p->hist[(start + i) % p->hist_cap]);
-		}
-	}
-	sj_ch(b, ']');
-}
-
-size_t sfp_format_history_json(const struct onud_state *s, uint32_t limit, char *buf, size_t cap)
-{
-	struct sfp_jbuf b = { buf, cap, 0 };
-	uint32_t i;
-
-	if (!buf || cap < 4)
-		return 0;
-	buf[0] = '\0';
-	sj_ch(&b, '{');
-	for (i = 0; i < s->sfp_count; i++) {
-		if (i > 0)
-			sj_ch(&b, ',');
-		fmt_sfp_hist_port(&b, &s->sfps[i], limit);
-	}
-	sj_ch(&b, '}');
 	return b.len;
 }

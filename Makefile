@@ -1,7 +1,7 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -O2 -ftree-vectorize -Wall -Wextra -Werror -ffunction-sections -fdata-sections
 LDFLAGS ?= -Wl,--gc-sections
-SRCS := src/main.c src/ring.c src/proto.c src/ipc.c src/sfp.c
+SRCS := src/main.c src/proto.c src/ipc.c src/sfp.c
 
 .PHONY: all san test audit clean
 

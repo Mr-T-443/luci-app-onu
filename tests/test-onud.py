@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""End-to-end test suite for onud (UDP+JSONL collector, RTT time sync, ring buffer, IPC)."""
+"""End-to-end test suite for onud (live-only UDP+JSONL collector, RTT time sync, syslog, IPC)."""
 import json
 import os
 import signal
@@ -74,6 +74,33 @@ def main() -> int:
             dbg.mkdir(parents=True, exist_ok=True)
             (dbg / "state").write_text("Module state: present\nMain state: link_up\nSignalling rate: 1250 kBd\nmoddef0: 1\n")
 
+        # 0. Removed -H flag must be rejected
+        bad_h = subprocess.run([binary, "-H", "64"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert bad_h.returncode != 0, "-H flag should have been rejected"
+        print("  [PASS] removed -H flag rejected cleanly")
+
+        # 0b. Quiet mode (-q) starts and shuts down cleanly without creating log files
+        q_port = pick_udp_port()
+        q_dir = st_dir / "quiet"
+        q_dir.mkdir()
+        q_proc = subprocess.Popen(
+            [binary, "-l", "127.0.0.1", "-p", str(q_port), "-o", "127.0.0.1",
+             "-P", str(onu_port), "-q", "-I", "", "-s", str(q_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(50):
+                if (q_dir / "onud.sock").exists() and (q_dir / "state.json").exists():
+                    break
+                time.sleep(0.02)
+            assert (q_dir / "onud.sock").exists() and (q_dir / "state.json").exists()
+        finally:
+            q_proc.send_signal(signal.SIGTERM)
+            assert q_proc.wait(timeout=5) == 0
+        q_files = sorted(p.name for p in q_dir.iterdir())
+        assert q_files == ["state.json"], f"unexpected files in quiet state_dir: {q_files}"
+        print("  [PASS] -q quiet flag accepted and no log files created")
+
         proc = subprocess.Popen(
             [
                 binary,
@@ -82,7 +109,7 @@ def main() -> int:
                 "-o", "127.0.0.1",
                 "-P", str(onu_port),
                 "-T", str(tok_path),
-                "-H", "64",
+                "-v",
                 "-O", "5",
                 "-S", "300",
                 "-I", "sfp1 sfp2",
@@ -112,7 +139,7 @@ def main() -> int:
             assert rsp["t2_ms"] >= 1700000000000 and rsp["t3_ms"] >= rsp["t2_ms"]
             print("  [PASS] 4-timestamp UDP time_req -> time_rsp")
 
-            # 2. Meta + telemetry ring buffer + atomic state.json
+            # 2. Meta + live telemetry + atomic state.json (no history/ring buffers)
             meta = {"t": "meta", "fw": "openwrt-rtl9602c-headless-epon-test", "profile": "headless-epon", "slot": {"r": 0, "c": 1, "n": 0, "other": "ok"}}
             onu.sendto(json.dumps(meta).encode() + b"\n", ("127.0.0.1", listen_port))
             for seq in range(1, 6):
@@ -130,7 +157,8 @@ def main() -> int:
             time.sleep(0.1)
 
             st = json.loads(state_path.read_text(encoding="utf-8"))
-            assert st["online"] is True and st["history_count"] == 5
+            assert st["online"] is True
+            assert "history_count" not in st and "history_cap" not in st and "acks" not in st
             assert st["meta"]["fw"] == "openwrt-rtl9602c-headless-epon-test"
             assert st["telem"]["seq"] == 5
             assert len(st["sfp"]) == 2 and st["sfp"][1]["name"] == "sfp2"
@@ -139,12 +167,10 @@ def main() -> int:
             assert abs(st["sfp"][1]["ddm"]["t"] - 51.4) < 0.05
             assert "s3cr3t" not in state_path.read_text(encoding="utf-8"), "token leaked into state.json!"
 
-            hist = json.loads(run_ctl(binary, sock_path, "history 3"))
-            assert len(hist["samples"]) == 3 and hist["samples"][-1]["seq"] == 5
-            assert "sfp2" in hist["sfp"] and len(hist["sfp"]["sfp2"]) >= 1
-            exported = run_ctl(binary, sock_path, "export 5").strip().splitlines()
-            assert len(exported) == 5 and json.loads(exported[0])["seq"] == 1
-            print("  [PASS] telemetry ring buffer, state.json privacy, history & JSONL export")
+            for removed_cmd in ("history 3", "export 5", "reset"):
+                rm_res = json.loads(run_ctl(binary, sock_path, removed_cmd))
+                assert rm_res["ok"] is False and rm_res["error"] == "unknown request", rm_res
+            print("  [PASS] live-only state.json, privacy, and history/export/reset IPC removed")
 
             # 3. Reboot detection triggers automatic time_set push
             rebt = dict(telem, seq=1)
@@ -182,7 +208,10 @@ def main() -> int:
             time.sleep(0.05)
             st2 = json.loads(run_ctl(binary, sock_path, "status"))
             assert st2["daemon"]["rx_bad_pkt"] >= 1 and st2["daemon"]["reboots"] >= 1
-            print("  [PASS] malformed datagram rejection & daemon counters")
+            assert st2["last_ack"]["msg"] == "pong"
+            files = sorted(p.name for p in st_dir.iterdir())
+            assert not any(f.endswith(".log") or "hist" in f for f in files), f"log/hist files found: {files}"
+            print("  [PASS] malformed datagram rejection, daemon counters & zero log files")
         finally:
             onu.close()
             proc.send_signal(signal.SIGTERM)
