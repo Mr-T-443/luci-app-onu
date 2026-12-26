@@ -7,14 +7,13 @@
 'require uci';
 
 var callStatus = rpc.declare({ object: 'luci.onu', method: 'status', expect: {} });
-var callHistory = rpc.declare({ object: 'luci.onu', method: 'history', params: ['limit'], expect: {} });
-var callExport = rpc.declare({ object: 'luci.onu', method: 'export_jsonl', params: ['limit'], expect: {} });
 var callCommand = rpc.declare({
 	object: 'luci.onu',
 	method: 'command',
 	params: ['cmd', 'ms', 'slot', 'epoch', 'stratum', 'enable', 'confirm'],
 	expect: {}
 });
+var EPHEMERAL_CAP = 300;
 
 function loadStylesheet() {
 	if (document.getElementById('onu-view-css'))
@@ -248,7 +247,6 @@ function renderHero(st, actionsNode, refreshLabel) {
 	var title = (prop(d, 'vendor', '') ? (d.vendor + ' ' + prop(d, 'part', '')) : 'SFP ONU Stick').trim();
 	var sub = prop(m, 'fw', 'Waiting for telemetry') + '  •  ' + prop(st, 'onu_ip', '—') + ':' +
 		prop(st, 'onu_port', '—') + '  •  Up ' + fmtUptime(prop(sys, 'up', null)) +
-		'  •  ' + prop(st, 'history_count', 0) + '/' + prop(st, 'history_cap', 300) + ' samples' +
 		'  •  ' + refreshLabel;
 
 	return E('div', { class: 'onu-box' }, [
@@ -671,7 +669,6 @@ function makeBtn(label, cls, fn) {
 }
 
 function pushSfpSamples(sfpHist, st) {
-	var cap = prop(st, 'history_cap', 300);
 	var nowS = Math.floor(prop(st, 'now_ms', Date.now()) / 1000);
 	(prop(st, 'sfp', []) || []).forEach(function(p) {
 		var d = prop(p, 'ddm', {}), s = prop(p, 'st', []);
@@ -682,7 +679,7 @@ function pushSfpSamples(sfpHist, st) {
 		var arr = sfpHist[p.name];
 		if (arr.length === 0 || arr[arr.length - 1][0] !== nowS) {
 			arr.push([nowS, prop(d, 'rx', null), prop(d, 'tx', null), prop(d, 't', null), prop(d, 'b', null), at(s, 4, 0), at(s, 5, 0)]);
-			if (arr.length > cap)
+			if (arr.length > EPHEMERAL_CAP)
 				arr.shift();
 		}
 	});
@@ -1175,7 +1172,7 @@ return view.extend({
 
 	load: function() {
 		loadStylesheet();
-		return Promise.all([callStatus(), callHistory(300), L.resolveDefault(uci.load('onu'), null)]);
+		return Promise.all([callStatus(), L.resolveDefault(uci.load('onu'), null)]);
 	},
 
 	execCmd: function(cmd, opts, toastEl) {
@@ -1207,26 +1204,11 @@ return view.extend({
 		]);
 	},
 
-	exportJsonl: function(toastEl) {
-		toastEl.textContent = 'Exporting JSONL...';
-		return callExport(600).then(function(res) {
-			var blob = new Blob([prop(res, 'jsonl', '')], { type: 'application/x-ndjson' });
-			var url = URL.createObjectURL(blob);
-			var a = document.createElement('a');
-			a.href = url;
-			a.download = 'sfp-onu-telemetry-' + Date.now() + '.jsonl';
-			a.click();
-			URL.revokeObjectURL(url);
-			toastEl.textContent = 'Exported JSONL.';
-		});
-	},
-
 	buildHeroActions: function(toastEl) {
 		var self = this;
 		return E('div', { class: 'onu-hero-actions' }, [
 			makeBtn('Ping', 'cbi-button-action', function() { self.execCmd('ping', {}, toastEl); }),
 			makeBtn('Sync Clock', 'cbi-button-apply', function() { self.execCmd('sync_time', {}, toastEl); }),
-			makeBtn('Export JSONL', 'cbi-button-positive', function() { self.exportJsonl(toastEl); }),
 			toastEl
 		]);
 	},
@@ -1366,18 +1348,17 @@ return view.extend({
 	appendNativeSample: function(n) {
 		var prev = this.nativeHist.length ? this.nativeHist[this.nativeHist.length - 1] : null;
 		this.nativeHist.push(this.buildNativePoint(n, prev, Date.now()));
-		if (this.nativeHist.length > 300)
+		if (this.nativeHist.length > EPHEMERAL_CAP)
 			this.nativeHist.shift();
 	},
 
 	appendSamples: function(st) {
 		var t = prop(st, 'telem', null);
 		var seq = prop(t, 'seq', null);
-		var cap = prop(st, 'history_cap', 300);
 		if (seq != null && seq !== this.lastSeq) {
 			this.lastSeq = seq;
 			this.hist.push(t);
-			if (this.hist.length > cap)
+			if (this.hist.length > EPHEMERAL_CAP)
 				this.hist.shift();
 		}
 		pushSfpSamples(this.sfpHist, st);
@@ -1446,10 +1427,9 @@ return view.extend({
 	render: function(data) {
 		var self = this;
 		var curState = data[0] || {};
-		this.hist = (data[1] && Array.isArray(data[1].samples)) ? data[1].samples : [];
-		this.sfpHist = (data[1] && data[1].sfp && typeof data[1].sfp === 'object') ? data[1].sfp : {};
-		if (this.hist.length > 0)
-			this.lastSeq = this.hist[this.hist.length - 1].seq;
+		this.hist = [];
+		this.sfpHist = {};
+		this.lastSeq = -1;
 
 		var toastEl = E('span', { class: 'onu-toast' }, '');
 		var heroActions = this.buildHeroActions(toastEl);

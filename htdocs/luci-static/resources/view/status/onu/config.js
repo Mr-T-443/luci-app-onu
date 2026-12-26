@@ -44,10 +44,10 @@ function addCollectorTab(s) {
 	o.password = true;
 	o.optional = true;
 
-	o = s.taboption('collector', form.Value, 'history_size', 'In-RAM Ring Buffer Samples',
-		'Stored strictly in RAM (zero flash/NVMe wear). 300 samples at 2 s = 10 minutes; max 1800.');
-	o.datatype = 'range(16,1800)';
-	o.default = '300';
+	o = s.taboption('collector', form.Flag, 'verbose_log', 'Verbose Logging (logread)',
+		'Enable verbose operational logging to syslog (logread). Uncheck for quiet mode (errors and warnings only).');
+	o.default = '1';
+	o.rmempty = false;
 
 	o = s.taboption('collector', form.Value, 'offline_timeout_s', 'Offline Timeout (seconds)',
 		'Mark ONU offline if no telemetry packet arrives within this interval.');
