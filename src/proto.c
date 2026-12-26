@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/timex.h>
+#include <syslog.h>
 
 static const char *skip_hws(const char *p, const char *end)
 {
@@ -149,6 +150,7 @@ bool proto_send_udp(struct onud_state *s, const struct sockaddr_in *dst,
 	if (n == (ssize_t)len)
 		return true;
 	s->st.tx_err++;
+	syslog(LOG_WARNING, "udp send failed");
 	return false;
 }
 
@@ -185,6 +187,7 @@ void proto_send_time_set(struct onud_state *s, uint64_t now_ms)
 	if (n > 0 && (size_t)n < sizeof(buf) && proto_send_udp(s, &dst, buf, (size_t)n)) {
 		s->st.tx_time_set++;
 		s->st.last_push_mono_ms = now_ms;
+		syslog(LOG_INFO, "time_set pushed epoch=%lld", (long long)(wms / 1000LL));
 	}
 }
 
@@ -226,6 +229,7 @@ static void detect_onu_reboot(struct onud_state *s, const char *json, size_t jle
 	}
 	if (rebooted) {
 		s->st.reboots_seen++;
+		syslog(LOG_WARNING, "ONU reboot detected (count=%u), pushing time_set", s->st.reboots_seen);
 		proto_send_time_set(s, now_ms);
 	}
 }
@@ -236,7 +240,7 @@ static void dispatch_telem_pkt(struct onud_state *s, const char *raw, size_t len
 	s->st.rx_telem++;
 	s->st.last_telem_mono_ms = now_ms;
 	detect_onu_reboot(s, raw, len, now_ms);
-	ring_push_telem(s, raw, len, (uint64_t)rx_wall_ms);
+	ipc_set_telem(s, raw, len, (uint64_t)rx_wall_ms);
 	s->state_dirty = true;
 }
 
@@ -252,16 +256,17 @@ static void dispatch_typed_pkt(struct onud_state *s, const char *ptype,
 		dispatch_telem_pkt(s, raw, len, now_ms, rx_wall_ms);
 	} else if (strcmp(ptype, "meta") == 0) {
 		s->st.rx_meta++;
-		ring_set_meta(s, raw, len, (uint64_t)rx_wall_ms);
+		ipc_set_meta(s, raw, len, (uint64_t)rx_wall_ms);
 		s->state_dirty = true;
 	} else if (strcmp(ptype, "ack") == 0) {
 		s->st.rx_ack++;
-		ring_push_ack(s, raw, len, (uint64_t)rx_wall_ms);
+		ipc_set_ack(s, raw, len, (uint64_t)rx_wall_ms);
 		(void)proto_json_get_str(raw, len, "id", ack_id, sizeof(ack_id));
 		ipc_notify_ack(s, ack_id, raw, len);
 		s->state_dirty = true;
 	} else {
 		s->st.rx_bad_pkt++;
+		syslog(LOG_DEBUG, "dropped unknown pkt type=%s", ptype);
 	}
 }
 
@@ -272,10 +277,12 @@ void proto_handle_udp(struct onud_state *s, const char *raw, size_t len,
 
 	if (s->cfg.strict_ip && src->sin_addr.s_addr != s->onu_ip_be) {
 		s->st.rx_bad_src++;
+		syslog(LOG_DEBUG, "dropped pkt from unexpected source");
 		return;
 	}
 	if (!proto_validate_json_obj(raw, &len)) {
 		s->st.rx_bad_pkt++;
+		syslog(LOG_DEBUG, "dropped malformed json pkt len=%zu", len);
 		return;
 	}
 	s->peer_seen = true;

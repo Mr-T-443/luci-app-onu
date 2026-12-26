@@ -11,7 +11,7 @@ TOK_FILE=/var/run/onu/.token
 
 start_service() {
 	local enabled listen_addr listen_port onu_ip onu_port token
-	local history_size offline_timeout_s time_push_s manage_firewall fw_zone
+	local offline_timeout_s time_push_s verbose_log manage_firewall fw_zone
 	local sfp_poll_enable sfp_ifaces sfp_poll_s
 
 	config_load onu
@@ -29,9 +29,9 @@ start_service() {
 	config_get onu_ip main onu_ip '192.168.0.1'
 	config_get onu_port main onu_port '4178'
 	config_get token main token ''
-	config_get history_size main history_size '300'
 	config_get offline_timeout_s main offline_timeout_s '10'
 	config_get time_push_s main time_push_s '300'
+	config_get_bool verbose_log main verbose_log 1
 	config_get_bool sfp_poll_enable main sfp_poll_enable 1
 	config_get sfp_ifaces main sfp_ifaces 'sfp1 sfp2'
 	config_get sfp_poll_s main sfp_poll_s '2'
@@ -53,12 +53,16 @@ start_service() {
 		-p "$listen_port" \
 		-o "$onu_ip" \
 		-P "$onu_port" \
-		-H "$history_size" \
 		-O "$offline_timeout_s" \
 		-S "$time_push_s" \
 		-I "$sfp_ifaces" \
 		-F "$sfp_poll_s" \
 		-s "$STATE_DIR"
+	if [ "$verbose_log" -eq 1 ]; then
+		procd_append_param command -v
+	else
+		procd_append_param command -q
+	fi
 	[ -n "$token" ] && procd_append_param command -T "$TOK_FILE"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1
