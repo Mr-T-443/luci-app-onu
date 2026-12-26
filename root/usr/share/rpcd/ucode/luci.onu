@@ -272,15 +272,6 @@ function read_status() {
 	};
 }
 
-function clamp_limit(val, def_val) {
-	let n = int(val ?? def_val);
-	if (n < 1)
-		n = def_val;
-	if (n > 1800)
-		n = 1800;
-	return n;
-}
-
 function build_cmd_payload(args) {
 	const cmd = args?.cmd ?? '';
 	if (!ALLOWED_CMDS[cmd])
@@ -305,28 +296,6 @@ const methods = {
 	status: {
 		call: function() {
 			return read_status();
-		}
-	},
-
-	history: {
-		args: { limit: 300 },
-		call: function(request) {
-			if (detect_backend() == 'native')
-				return { samples: [], sfp: {} };
-			const lim = clamp_limit(request.args?.limit, 300);
-			const parsed = parse_json_safe(run_ctl(`history ${lim}`));
-			return parsed ?? { samples: [], sfp: {} };
-		}
-	},
-
-	export_jsonl: {
-		args: { limit: 600 },
-		call: function(request) {
-			if (detect_backend() == 'native')
-				return { jsonl: '' };
-			const lim = clamp_limit(request.args?.limit, 600);
-			const raw = run_ctl(`export ${lim}`);
-			return { jsonl: raw ?? '' };
 		}
 	},
 

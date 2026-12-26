@@ -87,8 +87,6 @@ const sampleStatus = {
 	online: true,
 	onu_ip: '192.168.0.1',
 	onu_port: 4178,
-	history_count: 2,
-	history_cap: 300,
 	daemon: { rx_telem: 10, tx_time_rsp: 1, rx_bad_src: 0 },
 	meta: { fw: 'openwrt-rtl9602c-headless-epon-f94c86e', profile: 'headless-epon', ddm: { vendor: 'ODI', part: 'DFP-34X-2C2', lim_ok: 1, rx_lo: -30, rx_hi: -3, tx_lo: -1, tx_hi: 5, t_lo: -10, t_hi: 85 }, soc_lim: { max: 95, crit: 110 } },
 	telem: {
@@ -108,14 +106,17 @@ const sampleStatus = {
 };
 
 const root = path.resolve(__dirname, '..');
+const calledRpcs = [];
 const rpcMock = (spec) => {
+	calledRpcs.push(spec.method);
 	if (spec.method === 'status') return sampleStatus;
-	if (spec.method === 'history') return { samples: [sampleStatus.telem, Object.assign({}, sampleStatus.telem, { seq: 11 })], sfp: { sfp2: [[1797580000, -3.0, -5.5, 51.4, 12.9, 500, 600], [1797580002, -2.99, -5.5, 51.4, 12.9, 520, 610]] } };
+	if (spec.method === 'history' || spec.method === 'export_jsonl')
+		throw new Error(`Forbidden router-side history RPC called: ${spec.method}`);
 	return { ok: true };
 };
 
 (async () => {
-	// (b) SFP mode must stay 100% intact
+	// (b) SFP mode must stay 100% intact (live-only, no router history/export)
 	const dash = loadLuciModule(path.join(root, 'htdocs/luci-static/resources/view/status/onu/dashboard.js'), rpcMock);
 	const dashTree = dash.mod.render(await dash.mod.load());
 	const dashJson = JSON.stringify(dashTree);
@@ -127,12 +128,43 @@ const rpcMock = (spec) => {
 	assert(dashJson.includes('15.100 mA'), 'legacy 15100 bias must normalize to 15.100 mA');
 	assert(!dashJson.includes('15100.000'), 'must not display 15100.000 mA');
 	assert(dashJson.includes('GOXS-BI3512-20D'), 'must include sfp2 transceiver details');
+	assert(!dashJson.includes('Export JSONL'), 'Export JSONL button must be removed');
+	assert(!/\d+\/\d+\s+samples/.test(dashJson), 'Hero must not display router history sample counts');
+	assert(!calledRpcs.includes('history') && !calledRpcs.includes('export_jsonl'), 'Dashboard must not call history or export_jsonl RPCs');
 	assert.strictEqual(dash.sandbox._pollIv, undefined, 'default ui_refresh_s=0 must defer to LuCI pollinterval');
+	// Ephemeral in-memory graph array accumulates live samples and resets on fresh render
+	assert.strictEqual(dash.mod.hist.length, 1, 'Ephemeral hist accumulates current live sample');
+	dash.mod.appendSamples(Object.assign({}, sampleStatus, { telem: Object.assign({}, sampleStatus.telem, { seq: 11 }) }));
+	assert.strictEqual(dash.mod.hist.length, 2, 'Ephemeral hist appends new seq');
+	dash.mod.render(await dash.mod.load());
+	assert.strictEqual(dash.mod.hist.length, 1, 'Fresh render wipes ephemeral hist array');
 
 	const cfg = loadLuciModule(path.join(root, 'htdocs/luci-static/resources/view/status/onu/config.js'), rpcMock);
 	await cfg.mod.load();
 	const cfgJson = JSON.stringify(cfg.mod.render());
 	assert(cfgJson.includes('onu_ip') && cfgJson.includes('manage_firewall') && cfgJson.includes('sfp_ifaces') && cfgJson.includes('ui_refresh_s') && cfgJson.includes('backend'));
+	assert(cfgJson.includes('verbose_log') && cfgJson.includes('Verbose Logging (logread)'), 'config.js must expose verbose_log toggle');
+	assert(!cfgJson.includes('history_size'), 'config.js must not expose history_size option');
+
+	// Verify rpcd ACL & ucode expose live status only (no history/export_jsonl)
+	const acl = JSON.parse(fs.readFileSync(path.join(root, 'root/usr/share/rpcd/acl.d/luci-app-onu.json'), 'utf8'));
+	const readUbus = acl['luci-app-onu'].read.ubus['luci.onu'];
+	assert(readUbus.includes('status') && !readUbus.includes('history') && !readUbus.includes('export_jsonl'),
+		'ACL must only expose status under read.ubus.luci.onu');
+	const ucodeSrc = fs.readFileSync(path.join(root, 'root/usr/share/rpcd/ucode/luci.onu'), 'utf8');
+	assert(!/\b(history|export_jsonl)\s*:/.test(ucodeSrc), 'luci.onu must not define history or export_jsonl handlers');
+
+	// Verify zero forbidden browser storage APIs
+	const forbiddenStorageRe = /localStorage|sessionStorage|indexedDB|IndexedDB|caches\.|document\.cookie/;
+	for (const rel of [
+		'htdocs/luci-static/resources/view/status/onu/dashboard.js',
+		'htdocs/luci-static/resources/view/status/onu/config.js',
+		'htdocs/luci-static/resources/view/status/include/25_onu.js',
+		'root/usr/share/rpcd/ucode/luci.onu'
+	]) {
+		const src = fs.readFileSync(path.join(root, rel), 'utf8');
+		assert(!forbiddenStorageRe.test(src), `${rel} must not use forbidden storage APIs`);
+	}
 
 	const inc = loadLuciModule(path.join(root, 'htdocs/luci-static/resources/view/status/include/25_onu.js'), rpcMock);
 	const incTree = inc.mod.render(await inc.mod.load());

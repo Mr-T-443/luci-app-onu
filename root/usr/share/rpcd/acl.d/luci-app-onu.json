@@ -4,9 +4,7 @@
 		"read": {
 			"ubus": {
 				"luci.onu": [
-					"status",
-					"history",
-					"export_jsonl"
+					"status"
 				],
 				"service": [
 					"list"
